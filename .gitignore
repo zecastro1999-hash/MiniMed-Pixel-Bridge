@@ -57,3 +57,4 @@ logindata*.json
 key.properties
 carelink-python-client-main/
 *_full_codebase.txt
+oracleJdk-*/

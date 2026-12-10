@@ -14,6 +14,13 @@ class InterceptedSgNotification {
   final double? activeInsulin;
   final double? carbsGrams;
   final String? carbsTime;
+  final double? bolusUnits;
+  final String? bolusTime;
+  final String? bolusType;
+  final int? manualBgValue;
+  final String? manualBgTime;
+  final bool manualBgIsCalibration;
+  final SensorAlert? sensorAlert;
   final double? reservoirRemaining;
   final String? pumpBatteryLabel;
   final int? pumpBatteryPercent;
@@ -35,6 +42,13 @@ class InterceptedSgNotification {
     this.activeInsulin,
     this.carbsGrams,
     this.carbsTime,
+    this.bolusUnits,
+    this.bolusTime,
+    this.bolusType,
+    this.manualBgValue,
+    this.manualBgTime,
+    this.manualBgIsCalibration = false,
+    this.sensorAlert,
     this.reservoirRemaining,
     this.pumpBatteryLabel,
     this.pumpBatteryPercent,
@@ -102,6 +116,14 @@ class NotificationService {
             parseIobFromText(rawCombined);
         final carbsGrams = (map['carbsGrams'] as num?)?.toDouble();
         final carbsTime = map['carbsTime']?.toString();
+        final bolusUnits = (map['bolusUnits'] as num?)?.toDouble();
+        final bolusTime = map['bolusTime']?.toString();
+        final bolusType = map['bolusType']?.toString();
+        final manualBgValue = (map['manualBgValue'] as num?)?.toInt();
+        final manualBgTime = map['manualBgTime']?.toString();
+        final manualBgIsCal = map['manualBgIsCal'] == true;
+        final sensorWarningCode = map['sensorWarningCode']?.toString();
+        final sensorWarningText = map['sensorWarningText']?.toString();
         final reservoir = (map['reservoirUnits'] as num?)?.toDouble();
         final pumpBattLabel = map['pumpBatteryLabel']?.toString();
         final rawBattPct = (map['pumpBatteryPercent'] as num?)?.toInt();
@@ -117,16 +139,28 @@ class NotificationService {
             DateTime.now().millisecondsSinceEpoch;
         final dt = DateTime.fromMillisecondsSinceEpoch(epochMs);
 
+        final SensorAlert? sensorAlert =
+            SensorAlert.fromCareLinkCode(sensorWarningCode, timestamp: dt) ??
+                SensorAlert.fromNativeText(sensorWarningText, timestamp: dt) ??
+                SensorAlert.fromNativeText(rawCombined, timestamp: dt);
+
         _controller.add(
           InterceptedSgNotification(
             eventType: eventType,
             packageName: pkg,
-            sgValue: sg,
+            sgValue: (sensorAlert?.invalidatesCurrentSg == true) ? null : sg,
             trend: trend,
             trendArrow: arrow,
             activeInsulin: iob,
             carbsGrams: carbsGrams,
             carbsTime: carbsTime,
+            bolusUnits: bolusUnits,
+            bolusTime: bolusTime,
+            bolusType: bolusType,
+            manualBgValue: manualBgValue,
+            manualBgTime: manualBgTime,
+            manualBgIsCalibration: manualBgIsCal,
+            sensorAlert: sensorAlert,
             reservoirRemaining: reservoir,
             pumpBatteryLabel: pumpBattLabel,
             pumpBatteryPercent: pumpBattPct,
@@ -290,6 +324,18 @@ class NotificationService {
     } catch (_) {}
   }
 
+  Future<void> showProactiveDropAlert({
+    required String title,
+    required String body,
+  }) async {
+    try {
+      await _methodChannel.invokeMethod('showProactiveDropAlert', {
+        'title': title,
+        'body': body,
+      });
+    } catch (_) {}
+  }
+
   Future<void> clearBridgeState() async {
     try {
       await _methodChannel.invokeMethod('clearLocalBridgeState');
@@ -328,6 +374,23 @@ class NotificationService {
           await HomeWidget.getWidgetData<String>('last_carbs_grams');
       final carbsTime =
           await HomeWidget.getWidgetData<String>('last_carbs_time');
+      final bolusUnitsStr =
+          await HomeWidget.getWidgetData<String>('last_bolus_units');
+      final bolusTime =
+          await HomeWidget.getWidgetData<String>('last_bolus_time');
+      final bolusType =
+          await HomeWidget.getWidgetData<String>('last_bolus_type');
+      final lastBgVal = await HomeWidget.getWidgetData<int>('last_bg_value');
+      final lastBgTime =
+          await HomeWidget.getWidgetData<String>('last_bg_time');
+      final lastBgIsCal =
+          await HomeWidget.getWidgetData<bool>('last_bg_is_cal');
+      final sensorWarnCode =
+          await HomeWidget.getWidgetData<String>('sensor_warning_code');
+      final sensorWarnText =
+          await HomeWidget.getWidgetData<String>('sensor_warning_text');
+      final sensorWarnTs =
+          await HomeWidget.getWidgetData<int>('sensor_warning_ts');
       final reservoirNumStr =
           await HomeWidget.getWidgetData<String>('reservoir_num');
       final pumpBattLabel =
@@ -347,7 +410,10 @@ class NotificationService {
       if (sgStr == null &&
           iobNumStr == null &&
           localHistoryJson == null &&
-          carbsGramsStr == null) {
+          carbsGramsStr == null &&
+          bolusUnitsStr == null &&
+          lastBgVal == null &&
+          sensorWarnCode == null) {
         return null;
       }
 
@@ -358,6 +424,15 @@ class NotificationService {
         'activeInsulin': double.tryParse(iobNumStr ?? ''),
         'lastCarbsGrams': double.tryParse(carbsGramsStr ?? ''),
         'lastCarbsTime': carbsTime,
+        'lastBolusUnits': double.tryParse(bolusUnitsStr ?? ''),
+        'lastBolusTime': bolusTime,
+        'lastBolusType': bolusType,
+        'lastBgValue': lastBgVal,
+        'lastBgTime': lastBgTime,
+        'lastBgIsCal': lastBgIsCal ?? false,
+        'sensorWarningCode': sensorWarnCode,
+        'sensorWarningText': sensorWarnText,
+        'sensorWarningTs': sensorWarnTs,
         'reservoirRemaining': double.tryParse(reservoirNumStr ?? ''),
         'pumpBatteryLabel': pumpBattLabel,
         'pumpBatteryPercent': pumpBattPct,
@@ -405,6 +480,13 @@ class NotificationService {
     final iob = (localState['activeInsulin'] as num?)?.toDouble();
     final carbsGrams = (localState['lastCarbsGrams'] as num?)?.toDouble();
     final carbsTime = localState['lastCarbsTime']?.toString();
+    final bolusUnits = (localState['lastBolusUnits'] as num?)?.toDouble();
+    final bolusType = localState['lastBolusType']?.toString() ?? 'BOLUS';
+    final lastBgValue = (localState['lastBgValue'] as num?)?.toInt();
+    final lastBgIsCal = localState['lastBgIsCal'] == true;
+    final sensorWarnCode = localState['sensorWarningCode']?.toString();
+    final sensorWarnText = localState['sensorWarningText']?.toString();
+    final sensorWarnTsMs = (localState['sensorWarningTs'] as num?)?.toInt();
     final reservoir = (localState['reservoirRemaining'] as num?)?.toDouble();
     final pumpBattLabel = localState['pumpBatteryLabel']?.toString();
     final rawBattPct = (localState['pumpBatteryPercent'] as num?)?.toInt();
@@ -477,7 +559,87 @@ class NotificationService {
       }
     }
 
-    final useLocalSg = sg != null &&
+    final mergedBoluses = List<BolusMarker>.from(base.bolusMarkers);
+    if (bolusUnits != null && bolusUnits > 0 && bolusUnits <= 60) {
+      final bTime = localDt ?? refNow;
+      final hasMatch = mergedBoluses.any(
+        (b) =>
+            (b.insulinUnits - bolusUnits).abs() < 0.05 &&
+            b.timestamp.difference(bTime).inMinutes.abs() <= 2,
+      );
+      if (!hasMatch) {
+        mergedBoluses.add(
+          BolusMarker(
+            insulinUnits: bolusUnits,
+            timestamp: bTime,
+            bolusType: bolusType,
+            origin: localOrigin == TelemetryOrigin.unknown
+                ? TelemetryOrigin.accessibility
+                : localOrigin,
+          ),
+        );
+      }
+    }
+
+    final mergedBg = List<BgReadingMarker>.from(base.bgMarkers);
+    if (lastBgValue != null && lastBgValue >= 20 && lastBgValue <= 600) {
+      final bgTime = localDt ?? refNow;
+      final hasMatch = mergedBg.any(
+        (b) =>
+            (b.bgValue - lastBgValue).abs() <= 1 &&
+            b.timestamp.difference(bgTime).inMinutes.abs() <= 2,
+      );
+      if (!hasMatch) {
+        mergedBg.add(
+          BgReadingMarker(
+            bgValue: lastBgValue,
+            timestamp: bgTime,
+            isCalibration: lastBgIsCal,
+            origin: localOrigin == TelemetryOrigin.unknown
+                ? TelemetryOrigin.accessibility
+                : localOrigin,
+          ),
+        );
+      }
+    }
+
+    final mergedAlerts = List<SensorAlert>.from(base.sensorAlerts);
+    DateTime? nativeWarnDt;
+    if (sensorWarnTsMs != null && sensorWarnTsMs > 0) {
+      nativeWarnDt = DateTime.fromMillisecondsSinceEpoch(sensorWarnTsMs);
+    }
+    final isNativeWarnRecent = nativeWarnDt == null ||
+        refNow.difference(nativeWarnDt).abs() <= const Duration(hours: 3);
+    final isSupersededByNewerValidSg = base.sgValue != null &&
+        base.sgDateTime != null &&
+        nativeWarnDt != null &&
+        base.sgDateTime!.isAfter(nativeWarnDt);
+
+    if (isNativeWarnRecent && !isSupersededByNewerValidSg) {
+      final nativeAlert = SensorAlert.fromCareLinkCode(
+            sensorWarnCode,
+            timestamp: nativeWarnDt ?? refNow,
+          ) ??
+          SensorAlert.fromNativeText(
+            sensorWarnText,
+            timestamp: nativeWarnDt ?? refNow,
+          );
+      if (nativeAlert != null &&
+          !mergedAlerts.any((a) => a.code == nativeAlert.code)) {
+        mergedAlerts.add(nativeAlert);
+      }
+    }
+
+    final bool activeInvalidatingFault =
+        base.hasActiveSensorFault ||
+            mergedAlerts.any((a) =>
+                a.invalidatesCurrentSg &&
+                (localDt == null ||
+                    a.timestamp == null ||
+                    !localDt.isAfter(a.timestamp!)));
+
+    final useLocalSg = !activeInvalidatingFault &&
+        sg != null &&
         sg >= 20 &&
         sg <= 600 &&
         localDt != null &&
@@ -485,8 +647,12 @@ class NotificationService {
             base.sgDateTime == null ||
             localDt.isAfter(base.sgDateTime!));
 
-    final resolvedSg = useLocalSg ? sg : (base.sgValue ?? sg);
-    final resolvedDt = useLocalSg ? localDt : (base.sgDateTime ?? localDt);
+    final resolvedSg = activeInvalidatingFault
+        ? null
+        : (useLocalSg ? sg : (base.sgValue ?? sg));
+    final resolvedDt = activeInvalidatingFault
+        ? null
+        : (useLocalSg ? localDt : (base.sgDateTime ?? localDt));
     final resolvedOrigin = useLocalSg
         ? (localOrigin == TelemetryOrigin.unknown
             ? TelemetryOrigin.notification
@@ -529,6 +695,7 @@ class NotificationService {
 
     return base.copyWith(
       sgValue: resolvedSg,
+      clearSgValue: resolvedSg == null,
       sgDateTime: resolvedDt,
       sgTrend: useLocalSg && trend != null ? trend : base.sgTrend,
       sgOrigin: resolvedOrigin,
@@ -539,8 +706,11 @@ class NotificationService {
       pumpBatteryLabel: base.pumpBatteryLabel ?? pumpBattLabel,
       sensorBatteryLabel: base.sensorBatteryLabel ?? sensorBatt,
       sensorDaysRemaining: base.sensorDaysRemaining ?? sensorDays,
+      sensorAlerts: mergedAlerts,
       sgHistory: mergedHistory,
       mealMarkers: mergedMeals,
+      bolusMarkers: mergedBoluses,
+      bgMarkers: mergedBg,
       dataSource: resolvedSource,
       rawNotificationSummary:
           rawNotifSummary ?? base.rawNotificationSummary,

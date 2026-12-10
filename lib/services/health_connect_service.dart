@@ -206,7 +206,19 @@ class PluginHealthConnectGateway implements HealthConnectGateway {
       startTime: startTime,
       endTime: endTime,
     );
-    return _health.removeDuplicates(raw);
+    // O(N) Set-based deduplication (replaces health plugin's O(N²) removeDuplicates
+    // which froze the UI thread for seconds on thousands of HR / 30d BG points).
+    final seen = <String>{};
+    final out = <HealthDataPoint>[];
+    for (final p in raw) {
+      final key = p.uuid.isNotEmpty
+          ? '${p.type.name}|${p.uuid}'
+          : '${p.type.name}|${p.dateFrom.millisecondsSinceEpoch}|${p.dateTo.millisecondsSinceEpoch}|${p.sourceId}|${p.value}';
+      if (seen.add(key)) {
+        out.add(p);
+      }
+    }
+    return out;
   }
 
   @override
@@ -272,6 +284,7 @@ class HealthConnectService {
   static const String _prefLastBgSyncOutcome = 'hc_diag_last_bg_outcome';
   static const String _prefFitbitAuthCached = 'hc_fitbit_auth_cached';
   static const String _prefFitbitMetricsCache = 'hc_fitbit_cached_metrics';
+  static const String _prefLast30dBackfillMs = 'hc_last_30d_backfill_ms';
 
   static const List<HealthDataType> fitbitReadTypes = [
     HealthDataType.WORKOUT,
@@ -287,6 +300,7 @@ class HealthConnectService {
     HealthDataType.BLOOD_GLUCOSE,
     HealthDataType.NUTRITION,
     HealthDataType.WORKOUT,
+    HealthDataType.DISTANCE_DELTA,
     HealthDataType.ACTIVE_ENERGY_BURNED,
     HealthDataType.TOTAL_CALORIES_BURNED,
     HealthDataType.HEART_RATE,
@@ -298,6 +312,7 @@ class HealthConnectService {
   static const List<HealthDataAccess> allRequestedPermissions = [
     HealthDataAccess.READ_WRITE,
     HealthDataAccess.READ_WRITE,
+    HealthDataAccess.READ,
     HealthDataAccess.READ,
     HealthDataAccess.READ,
     HealthDataAccess.READ,
@@ -539,8 +554,18 @@ class HealthConnectService {
 
   Future<FitbitHealthMetrics> fetchFitbitMetrics24h({
     bool requestPermissionIfMissing = false,
+    Duration minCacheAge = Duration.zero,
   }) async {
     try {
+      if (!requestPermissionIfMissing && minCacheAge > Duration.zero) {
+        final cached = await loadCachedFitbitMetrics();
+        if (cached != null &&
+            cached.authorized &&
+            cached.fetchedAt != null &&
+            _nowProvider().difference(cached.fetchedAt!).abs() < minCacheAge) {
+          return cached;
+        }
+      }
       final available = await _gateway.isAvailable();
       if (!available) {
         return const FitbitHealthMetrics(
@@ -762,6 +787,58 @@ class HealthConnectService {
         authorized: false,
         errorMessage: 'Erro ao ler dados Fitbit do Health Connect.',
       );
+    }
+  }
+
+  /// Lazily backfills up to 30 days of historical blood glucose readings from
+  /// Health Connect (for 30-day HbA1c / GMI) tagged with
+  /// [TelemetryOrigin.healthConnect] so they are never re-inserted.
+  /// Throttled to at most once every 6 hours unless [forceRefresh] is true so
+  /// pull-to-refresh never freezes fetching thousands of Health Connect records.
+  Future<List<SgReading>> fetchGlucoseHistory30d({
+    bool forceRefresh = false,
+  }) async {
+    try {
+      final prefs = await _prefsProvider();
+      final now = _nowProvider();
+      if (!forceRefresh) {
+        final lastMs = prefs?.getInt(_prefLast30dBackfillMs) ?? 0;
+        if (lastMs > 0 &&
+            now.millisecondsSinceEpoch - lastMs <
+                const Duration(hours: 6).inMilliseconds) {
+          return const [];
+        }
+      }
+      if (!await _gateway.isAvailable()) return const [];
+      if (!await hasGlucoseReadPermission()) return const [];
+      final startTime = now.subtract(const Duration(days: 30));
+      final points = await _gateway.getHealthDataFromTypes(
+        types: const [HealthDataType.BLOOD_GLUCOSE],
+        startTime: startTime,
+        endTime: now,
+      );
+      final readings = <SgReading>[];
+      for (final point in points) {
+        final rawVal = _extractNumericValue(point);
+        if (rawVal == null || rawVal <= 0) continue;
+        final mgDl = point.unit == HealthDataUnit.MILLIMOLES_PER_LITER
+            ? (rawVal * 18.0182).round()
+            : rawVal.round();
+        final r = SgReading(
+          sg: mgDl,
+          timestamp: point.dateFrom,
+          origin: TelemetryOrigin.healthConnect,
+          sourceId: point.uuid,
+        );
+        if (r.isValidAt(now)) {
+          readings.add(r);
+        }
+      }
+      readings.sort((a, b) => a.timestamp.compareTo(b.timestamp));
+      await prefs?.setInt(_prefLast30dBackfillMs, now.millisecondsSinceEpoch);
+      return readings;
+    } catch (_) {
+      return const [];
     }
   }
 

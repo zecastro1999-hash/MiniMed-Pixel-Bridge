@@ -35,7 +35,6 @@ class MinimedWidgetProvider : HomeWidgetProvider() {
             val sgValueStr = widgetData.getString("sg_value", null)
             val trendCode = widgetData.getString("sg_trend", "NONE") ?: "NONE"
             val trendArrow = widgetData.getString("sg_trend_arrow", "→") ?: "→"
-            val pred30Label = widgetData.getString("predicted_30m_label", "indisponível") ?: "indisponível"
             val tirPercent = widgetData.getString("tir_percent", "--%") ?: "--%"
             val rawIob = widgetData.getString("active_insulin", null)
             val fallbackUpdated = widgetData.getString("last_updated", "--") ?: "--"
@@ -46,34 +45,74 @@ class MinimedWidgetProvider : HomeWidgetProvider() {
             val sgDisplay = if (sgInt != null && sgInt > 0) "$sgInt mg/dL" else "-- mg/dL"
 
             val trendDesc = widgetData.getString("sg_trend_text_pt", null) ?: trendDescriptionPt(trendCode)
-            val effectivePredLabel = if (isStale) "indisponível (leitura antiga)" else pred30Label
+            val predSg = widgetData.getString("predicted_30m_sg", null)?.toIntOrNull()?.takeIf { it in 20..600 }
+            val predValidated = widgetData.getString("predicted_30m_validated", "false") == "true"
+            val sensorAlertTitle = widgetData.getString("sensor_alert_title", null)?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?: widgetData.getString("sensor_warning_text", null)?.trim()?.takeIf { it.isNotEmpty() }
+            val sensorInvalidatesSg = widgetData.getString("sensor_alert_invalidates_sg", "false") == "true"
+            val targetLow = (widgetData.getString("target_low_mgdl", null)?.toIntOrNull() ?: 70).coerceIn(50, 120)
+            val targetHigh = (widgetData.getString("target_high_mgdl", null)?.toIntOrNull() ?: 180).coerceIn(120, 300)
+            val severeHigh = maxOf(250, targetHigh + 50)
+            val predLine = when {
+                sensorAlertTitle != null -> "⚠️ $sensorAlertTitle"
+                sgInt == null || sgInt <= 0 -> "Previsão indisponível"
+                isStale -> "⚠️ Leitura desatualizada ($ageLabel)"
+                sgInt < 54 -> "⚠️ Alerta crítico: hipoglicemia grave"
+                sgInt < targetLow -> "⚠️ Atenção: glicose baixa"
+                trendCode == "DOWN_DOUBLE" || trendCode == "DOUBLE_DOWN" -> "⚠️ Glicose a descer rapidamente"
+                sgInt > severeHigh -> "⚠️ Atenção: glicose muito elevada"
+                trendCode == "UP_DOUBLE" || trendCode == "DOUBLE_UP" -> "⚠️ Glicose a subir rapidamente"
+                predValidated && predSg != null -> "Em 30 min: $predSg mg/dL (estimativa)"
+                else -> "Previsão indisponível"
+            }
             val iobDisplay = formatPortugueseDecimal(rawIob) ?: "-- U"
 
             views.setTextViewText(R.id.widget_title, "MiniMed 780G")
             views.setTextViewText(R.id.widget_updated, ageLabel)
-            views.setTextViewText(R.id.widget_sg_value, sgDisplay)
-            views.setTextViewText(R.id.widget_sg_trend, if (sgInt != null && sgInt > 0) trendArrow else "")
+            views.setTextViewText(
+                R.id.widget_sg_value,
+                if (sensorInvalidatesSg && sensorAlertTitle != null) "-- mg/dL" else sgDisplay
+            )
+            views.setTextViewText(
+                R.id.widget_sg_trend,
+                if (!sensorInvalidatesSg && sgInt != null && sgInt > 0) trendArrow else ""
+            )
             views.setTextViewText(
                 R.id.widget_trend_label,
-                if (sgInt == null || sgInt <= 0) "Sem leitura disponível" else if (isStale) "$trendDesc · antiga" else trendDesc
+                if (sensorAlertTitle != null && sensorInvalidatesSg) sensorAlertTitle
+                else if (sgInt == null || sgInt <= 0) "Sem leitura disponível"
+                else if (isStale) "$trendDesc · antiga"
+                else trendDesc
             )
-            views.setTextViewText(R.id.widget_prediction_line, "Previsão 30 min: $effectivePredLabel")
+            views.setTextViewText(R.id.widget_prediction_line, predLine)
             views.setTextViewText(R.id.widget_tir_pill, "No alvo: $tirPercent · 24h")
             views.setTextViewText(R.id.widget_iob_pill, iobDisplay)
 
-            if (isStale) {
-                views.setTextColor(R.id.widget_updated, Color.parseColor("#FFFFB4AB"))
-                views.setTextColor(R.id.widget_sg_value, Color.parseColor("#FFD5B195"))
+            if (sensorAlertTitle != null || isStale) {
+                views.setTextColor(R.id.widget_updated, Color.parseColor("#FFFF8A80"))
+                views.setTextColor(R.id.widget_sg_value, Color.parseColor("#FFCBB19D"))
+                views.setTextColor(R.id.widget_prediction_line, Color.parseColor("#FFFF8A80"))
             } else if (sgInt != null && sgInt > 0) {
-                views.setTextColor(R.id.widget_updated, Color.parseColor("#FFD5B195"))
+                views.setTextColor(R.id.widget_updated, Color.parseColor("#FFCBB19D"))
                 when {
-                    sgInt < 70 -> views.setTextColor(R.id.widget_sg_value, Color.parseColor("#FFFFB4AB"))
-                    sgInt > 250 -> views.setTextColor(R.id.widget_sg_value, Color.parseColor("#FFFFCCA7"))
-                    else -> views.setTextColor(R.id.widget_sg_value, Color.parseColor("#FFFFFFFF"))
+                    sgInt < targetLow -> {
+                        views.setTextColor(R.id.widget_sg_value, Color.parseColor("#FFFF8A80"))
+                        views.setTextColor(R.id.widget_prediction_line, Color.parseColor("#FFFF8A80"))
+                    }
+                    sgInt > severeHigh -> {
+                        views.setTextColor(R.id.widget_sg_value, Color.parseColor("#FFFFCA80"))
+                        views.setTextColor(R.id.widget_prediction_line, Color.parseColor("#FFFFCA80"))
+                    }
+                    else -> {
+                        views.setTextColor(R.id.widget_sg_value, Color.parseColor("#FFF6EFEA"))
+                        views.setTextColor(R.id.widget_prediction_line, Color.parseColor("#FFFFCCA7"))
+                    }
                 }
             } else {
-                views.setTextColor(R.id.widget_updated, Color.parseColor("#FFD5B195"))
-                views.setTextColor(R.id.widget_sg_value, Color.parseColor("#FFD5B195"))
+                views.setTextColor(R.id.widget_updated, Color.parseColor("#FFCBB19D"))
+                views.setTextColor(R.id.widget_sg_value, Color.parseColor("#FFCBB19D"))
+                views.setTextColor(R.id.widget_prediction_line, Color.parseColor("#FFCBB19D"))
             }
 
             val launchIntent = Intent(context, MainActivity::class.java).apply {

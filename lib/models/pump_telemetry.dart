@@ -65,20 +65,420 @@ class TargetRangeConfig {
   int get hashCode => Object.hash(lowMgDl, highMgDl);
 }
 
+enum SensorAlertSeverity {
+  critical,
+  warning,
+  info;
+
+  static SensorAlertSeverity fromString(String? raw) {
+    final lower = (raw ?? '').trim().toLowerCase();
+    for (final v in values) {
+      if (v.name == lower) return v;
+    }
+    return SensorAlertSeverity.warning;
+  }
+}
+
+class SensorAlert {
+  final String code;
+  final String titlePt;
+  final String messagePt;
+  final SensorAlertSeverity severity;
+  final bool invalidatesCurrentSg;
+  final DateTime? timestamp;
+
+  const SensorAlert({
+    required this.code,
+    required this.titlePt,
+    required this.messagePt,
+    this.severity = SensorAlertSeverity.warning,
+    this.invalidatesCurrentSg = false,
+    this.timestamp,
+  });
+
+  /// Returns true when [rawState] represents a sensor malfunction, calibration
+  /// block, updating/warm-up phase, or missing signal whose SG values MUST NOT
+  /// be counted in glucose averages, HbA1c, TIR, or chart curves.
+  static bool isErrorSensorState(String? rawState) {
+    if (rawState == null) return false;
+    final norm = rawState.trim().toUpperCase();
+    if (norm.isEmpty ||
+        norm == 'NO_ERROR_MESSAGE' ||
+        norm == 'NO_ERROR' ||
+        norm == 'NONE' ||
+        norm == 'OK' ||
+        norm == 'NORMAL' ||
+        norm == 'ACTIVE' ||
+        norm == 'CALIBRATED' ||
+        norm == 'CALIBRATION_NO_ERROR' ||
+        norm == 'IN_RANGE' ||
+        norm == 'GOOD') {
+      return false;
+    }
+    const faultTokens = [
+      'ERROR',
+      'FAULT',
+      'FAIL',
+      'CHANGE',
+      'REPLACE',
+      'EXPIRED',
+      'END_OF_LIFE',
+      'UPDATING',
+      'UPDATE',
+      'WARM',
+      'INIT',
+      'CALIBRAT',
+      'LOST',
+      'NO_DATA',
+      'NO_SENSOR',
+      'NO_SG',
+      'MISSING',
+      'UNKNOWN',
+      'OFF',
+      'BAD',
+      'INVALID',
+      'WAIT',
+      'DO_NOT',
+      'SUSPEND',
+      'DISCONNECT',
+      'NOT_CONNECTED',
+      'TRANSMITTER_BATTERY_EMPTY',
+    ];
+    return faultTokens.any((token) => norm.contains(token));
+  }
+
+  /// Maps CareLink `sensorState`, `systemStatusMessage`, or alarm codes to a
+  /// clear Portuguese [SensorAlert]. Returns null when status is healthy/normal.
+  static SensorAlert? fromCareLinkCode(
+    String? rawCode, {
+    DateTime? timestamp,
+    String? fallbackMessage,
+  }) {
+    if (rawCode == null || rawCode.trim().isEmpty) return null;
+    final code = rawCode.trim().toUpperCase();
+
+    if (code == 'NO_ERROR_MESSAGE' ||
+        code == 'NO_ERROR' ||
+        code == 'NONE' ||
+        code == 'OK' ||
+        code == 'NORMAL' ||
+        code == 'ACTIVE' ||
+        code == 'CALIBRATED' ||
+        code == 'CALIBRATION_NO_ERROR') {
+      return null;
+    }
+
+    if (code.contains('UPDATING') || code.contains('SENSOR_UPDATE')) {
+      return SensorAlert(
+        code: 'SENSOR_UPDATING',
+        titlePt: 'Atualizar sensor',
+        messagePt:
+            'O sensor está a atualizar leituras. Os valores durante esta fase são excluídos da média.',
+        severity: SensorAlertSeverity.warning,
+        invalidatesCurrentSg: true,
+        timestamp: timestamp,
+      );
+    }
+
+    if (code.contains('CHANGE_SENSOR') ||
+        code.contains('REPLACE_SENSOR') ||
+        code.contains('END_OF_LIFE') ||
+        code.contains('SENSOR_EXPIRED') ||
+        code == 'EXPIRED') {
+      return SensorAlert(
+        code: 'CHANGE_SENSOR',
+        titlePt: 'Mudar sensor',
+        messagePt:
+            'O sensor atingiu o fim de vida útil ou avariou e precisa de ser substituído.',
+        severity: SensorAlertSeverity.critical,
+        invalidatesCurrentSg: true,
+        timestamp: timestamp,
+      );
+    }
+
+    if (code.contains('WARM') || code.contains('INITIALIZ')) {
+      return SensorAlert(
+        code: 'WARM_UP',
+        titlePt: 'Sensor a aquecer',
+        messagePt:
+            'O novo sensor está em período de aquecimento. As leituras serão retomadas automaticamente.',
+        severity: SensorAlertSeverity.info,
+        invalidatesCurrentSg: true,
+        timestamp: timestamp,
+      );
+    }
+
+    if (code.contains('CAL_ERROR') ||
+        code.contains('CALIBRATION_NOT_ACCEPTED') ||
+        code.contains('CALIBRATION_FAILED')) {
+      return SensorAlert(
+        code: 'CAL_ERROR',
+        titlePt: 'Calibração não aceite',
+        messagePt:
+            'A calibração não foi aceite pelo sensor. Aguarda ou verifica uma nova medição capilar (GS).',
+        severity: SensorAlertSeverity.warning,
+        invalidatesCurrentSg: true,
+        timestamp: timestamp,
+      );
+    }
+
+    if (code.contains('DO_NOT_CALIBRATE') || code.contains('WAIT_TO_CALIBRATE')) {
+      return SensorAlert(
+        code: 'WAIT_TO_CALIBRATE',
+        titlePt: 'Aguardar para calibrar',
+        messagePt:
+            'O sensor pediu para aguardar antes de inserir uma nova calibração.',
+        severity: SensorAlertSeverity.warning,
+        invalidatesCurrentSg: true,
+        timestamp: timestamp,
+      );
+    }
+
+    if (code.contains('CALIBRAT') ||
+        code.contains('BG_REQUIRED') ||
+        code.contains('ENTER_BG')) {
+      return SensorAlert(
+        code: 'CALIBRATION_REQUIRED',
+        titlePt: 'Calibração / GS necessária',
+        messagePt:
+            'A bomba solicitou uma medição de glicemia capilar (GS) com o medidor.',
+        severity: SensorAlertSeverity.warning,
+        invalidatesCurrentSg: false,
+        timestamp: timestamp,
+      );
+    }
+
+    if (code.contains('LOST_SENSOR') ||
+        code.contains('LOST_SIGNAL') ||
+        code.contains('NO_DATA_FROM_PUMP') ||
+        code.contains('NO_COMMUNICATION') ||
+        code.contains('DISCONNECT')) {
+      return SensorAlert(
+        code: 'LOST_SENSOR_SIGNAL',
+        titlePt: 'Sinal do sensor perdido',
+        messagePt:
+            'Sem comunicação com o transmissor/sensor. Aproxima a bomba do sensor.',
+        severity: SensorAlertSeverity.warning,
+        invalidatesCurrentSg: true,
+        timestamp: timestamp,
+      );
+    }
+
+    if (code.contains('SENSOR_ERROR') ||
+        code.contains('SENSOR_FAIL') ||
+        code.contains('SENSOR_FAULT') ||
+        code.contains('BAD_READING') ||
+        code.contains('NO_SG') ||
+        code.contains('NO_SENSOR')) {
+      return SensorAlert(
+        code: 'SENSOR_ERROR',
+        titlePt: 'Erro no sensor',
+        messagePt:
+            'Leitura indisponível devido a falha temporária do sensor (excluída da média).',
+        severity: SensorAlertSeverity.critical,
+        invalidatesCurrentSg: true,
+        timestamp: timestamp,
+      );
+    }
+
+    if (code.contains('TRANSMITTER') && code.contains('BATTERY')) {
+      return SensorAlert(
+        code: 'TRANSMITTER_BATTERY_LOW',
+        titlePt: 'Bateria do transmissor baixa',
+        messagePt: 'Recarrega o transmissor do sensor assim que possível.',
+        severity: SensorAlertSeverity.warning,
+        invalidatesCurrentSg: false,
+        timestamp: timestamp,
+      );
+    }
+
+    if (code.contains('SUSPENDED_ON_LOW') || code.contains('SUSPENDED_BEFORE_LOW')) {
+      return SensorAlert(
+        code: code,
+        titlePt: 'Insulina suspensa (SmartGuard)',
+        messagePt: 'A administração basal foi suspensa preventivamente pela bomba.',
+        severity: SensorAlertSeverity.info,
+        invalidatesCurrentSg: false,
+        timestamp: timestamp,
+      );
+    }
+
+    if (code.contains('BELOW_40') ||
+        code.contains('LOW_SG') ||
+        code.contains('URGENT_LOW') ||
+        code.contains('SEVERE_HYPO')) {
+      return SensorAlert(
+        code: 'SEVERE_LOW_SG',
+        titlePt: 'Hipoglicemia grave (LOW / <40)',
+        messagePt: 'A bomba reportou glicose criticamente baixa.',
+        severity: SensorAlertSeverity.critical,
+        invalidatesCurrentSg: false,
+        timestamp: timestamp,
+      );
+    }
+
+    if (isErrorSensorState(code)) {
+      return SensorAlert(
+        code: code,
+        titlePt: 'Aviso do sensor',
+        messagePt: fallbackMessage ??
+            'Estado do sensor reportado pela 780G: ${code.replaceAll('_', ' ').toLowerCase()}.',
+        severity: SensorAlertSeverity.warning,
+        invalidatesCurrentSg: true,
+        timestamp: timestamp,
+      );
+    }
+
+    return null;
+  }
+
+  /// Detects Portuguese and English sensor warning phrases scraped from
+  /// MiniMed Mobile notifications or Accessibility screen text.
+  static SensorAlert? fromNativeText(String? rawText, {DateTime? timestamp}) {
+    if (rawText == null || rawText.trim().isEmpty) return null;
+    final lower = rawText.trim().toLowerCase();
+
+    if (lower.contains('atualizar sensor') ||
+        lower.contains('a atualizar o sensor') ||
+        lower.contains('sensor a atualizar') ||
+        lower.contains('sensor updating') ||
+        lower.contains('updating sensor')) {
+      return fromCareLinkCode('SENSOR_UPDATING', timestamp: timestamp);
+    }
+    if (lower.contains('mudar sensor') ||
+        lower.contains('mudar o sensor') ||
+        lower.contains('substituir sensor') ||
+        lower.contains('substituir o sensor') ||
+        lower.contains('change sensor') ||
+        lower.contains('replace sensor') ||
+        lower.contains('sensor expirado') ||
+        lower.contains('fim do sensor') ||
+        lower.contains('sensor expired') ||
+        lower.contains('end of life')) {
+      return fromCareLinkCode('CHANGE_SENSOR', timestamp: timestamp);
+    }
+    if (lower.contains('aquecimento') ||
+        lower.contains('a aquecer') ||
+        lower.contains('warm up') ||
+        lower.contains('warm-up') ||
+        lower.contains('warming up')) {
+      return fromCareLinkCode('WARM_UP', timestamp: timestamp);
+    }
+    if (lower.contains('calibração não aceite') ||
+        lower.contains('calibracao nao aceite') ||
+        lower.contains('calibration not accepted') ||
+        lower.contains('erro de calibração')) {
+      return fromCareLinkCode('CAL_ERROR', timestamp: timestamp);
+    }
+    if (lower.contains('calibração necessária') ||
+        lower.contains('calibracao necessaria') ||
+        lower.contains('calibrar agora') ||
+        lower.contains('inserir gs') ||
+        lower.contains('bg required') ||
+        lower.contains('calibration required')) {
+      return fromCareLinkCode('CALIBRATION_REQUIRED', timestamp: timestamp);
+    }
+    if (lower.contains('sinal do sensor perdido') ||
+        lower.contains('perda de sinal') ||
+        lower.contains('lost sensor signal') ||
+        lower.contains('sem comunicação com o sensor') ||
+        lower.contains('sem sinal do sensor')) {
+      return fromCareLinkCode('LOST_SENSOR_SIGNAL', timestamp: timestamp);
+    }
+    if (lower.contains('erro do sensor') ||
+        lower.contains('erro no sensor') ||
+        lower.contains('falha do sensor') ||
+        lower.contains('sensor error') ||
+        lower.contains('sem leituras do sensor')) {
+      return fromCareLinkCode('SENSOR_ERROR', timestamp: timestamp);
+    }
+    return null;
+  }
+
+  Map<String, dynamic> toJson() => {
+        'code': code,
+        'titlePt': titlePt,
+        'messagePt': messagePt,
+        'severity': severity.name,
+        'invalidatesCurrentSg': invalidatesCurrentSg,
+        if (timestamp != null) 'timestamp': timestamp!.toUtc().toIso8601String(),
+      };
+
+  factory SensorAlert.fromJson(Map<String, dynamic> json) => SensorAlert(
+        code: json['code']?.toString() ?? 'SENSOR_ALERT',
+        titlePt: json['titlePt']?.toString() ?? 'Aviso do sensor',
+        messagePt: json['messagePt']?.toString() ?? '',
+        severity: SensorAlertSeverity.fromString(json['severity']?.toString()),
+        invalidatesCurrentSg: json['invalidatesCurrentSg'] == true,
+        timestamp: json['timestamp'] != null
+            ? DateTime.tryParse(json['timestamp'].toString())
+            : null,
+      );
+}
+
+class BgReadingMarker {
+  final int bgValue;
+  final DateTime timestamp;
+  final bool isCalibration;
+  final TelemetryOrigin origin;
+  final String? sourceId;
+
+  const BgReadingMarker({
+    required this.bgValue,
+    required this.timestamp,
+    this.isCalibration = false,
+    this.origin = TelemetryOrigin.unknown,
+    this.sourceId,
+  });
+
+  bool isValidAt(DateTime now) {
+    if (bgValue < 20 || bgValue > 600) return false;
+    if (timestamp.year < 2020) return false;
+    if (timestamp.isAfter(now.add(const Duration(minutes: 5)))) return false;
+    return true;
+  }
+
+  Map<String, dynamic> toJson() => {
+        'bgValue': bgValue,
+        'timestamp': timestamp.toUtc().toIso8601String(),
+        'isCalibration': isCalibration,
+        'origin': origin.name,
+        if (sourceId != null) 'sourceId': sourceId,
+      };
+
+  factory BgReadingMarker.fromJson(Map<String, dynamic> json) =>
+      BgReadingMarker(
+        bgValue: (json['bgValue'] as num?)?.toInt() ?? 0,
+        timestamp: DateTime.tryParse(json['timestamp']?.toString() ?? '') ??
+            DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
+        isCalibration: json['isCalibration'] == true,
+        origin: TelemetryOrigin.fromString(json['origin']?.toString()),
+        sourceId: json['sourceId']?.toString(),
+      );
+}
+
 class SgReading {
   final int sg;
   final DateTime timestamp;
   final TelemetryOrigin origin;
   final String? sourceId;
+  final String? sensorState;
+  final bool isSensorError;
 
   const SgReading({
     required this.sg,
     required this.timestamp,
     this.origin = TelemetryOrigin.unknown,
     this.sourceId,
+    this.sensorState,
+    this.isSensorError = false,
   });
 
+  bool get hasSensorFault =>
+      isSensorError || SensorAlert.isErrorSensorState(sensorState);
+
   bool isValidAt(DateTime now) {
+    if (hasSensorFault) return false;
     if (sg < 20 || sg > 600) return false;
     // Reject absurd timestamps before 2020 or too far in the future.
     if (timestamp.year < 2020) return false;
@@ -93,6 +493,8 @@ class SgReading {
         'timestamp': timestamp.toUtc().toIso8601String(),
         'origin': origin.name,
         if (sourceId != null) 'sourceId': sourceId,
+        if (sensorState != null) 'sensorState': sensorState,
+        if (isSensorError) 'isSensorError': true,
       };
 
   factory SgReading.fromJson(Map<String, dynamic> json) => SgReading(
@@ -101,6 +503,8 @@ class SgReading {
             DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
         origin: TelemetryOrigin.fromString(json['origin']?.toString()),
         sourceId: json['sourceId']?.toString(),
+        sensorState: json['sensorState']?.toString(),
+        isSensorError: json['isSensorError'] == true,
       );
 }
 
@@ -148,17 +552,45 @@ class BolusMarker {
   final double insulinUnits;
   final DateTime timestamp;
   final String bolusType;
+  final TelemetryOrigin origin;
+  final String? sourceId;
 
   const BolusMarker({
     required this.insulinUnits,
     required this.timestamp,
     this.bolusType = 'BOLUS',
+    this.origin = TelemetryOrigin.unknown,
+    this.sourceId,
   });
+
+  bool get isAutoCorrection {
+    final u = bolusType.toUpperCase();
+    return u.contains('AUTO') || u.contains('SMARTGUARD');
+  }
+
+  String get displayTypePt {
+    final u = bolusType.toUpperCase();
+    if (u.contains('AUTO')) return 'Autocorreção';
+    if (u.contains('RECOMMEND')) return 'Bólus recomendado';
+    if (u.contains('MANUAL')) return 'Bólus manual';
+    if (u.contains('MEAL')) return 'Bólus refeição';
+    if (u.contains('CORRECTION')) return 'Bólus correção';
+    return 'Bólus';
+  }
+
+  bool isValidAt(DateTime now) {
+    if (insulinUnits <= 0 || insulinUnits > 60) return false;
+    if (timestamp.year < 2020) return false;
+    if (timestamp.isAfter(now.add(const Duration(minutes: 5)))) return false;
+    return true;
+  }
 
   Map<String, dynamic> toJson() => {
         'insulinUnits': insulinUnits,
         'timestamp': timestamp.toUtc().toIso8601String(),
         'bolusType': bolusType,
+        'origin': origin.name,
+        if (sourceId != null) 'sourceId': sourceId,
       };
 
   factory BolusMarker.fromJson(Map<String, dynamic> json) => BolusMarker(
@@ -166,6 +598,8 @@ class BolusMarker {
         timestamp: DateTime.tryParse(json['timestamp']?.toString() ?? '') ??
             DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
         bolusType: json['bolusType']?.toString() ?? 'BOLUS',
+        origin: TelemetryOrigin.fromString(json['origin']?.toString()),
+        sourceId: json['sourceId']?.toString(),
       );
 }
 
@@ -177,6 +611,13 @@ class AutoBasalMarker {
     required this.bolusAmount,
     required this.timestamp,
   });
+
+  bool isValidAt(DateTime now) {
+    if (bolusAmount <= 0 || bolusAmount > 25) return false;
+    if (timestamp.year < 2020) return false;
+    if (timestamp.isAfter(now.add(const Duration(minutes: 5)))) return false;
+    return true;
+  }
 
   Map<String, dynamic> toJson() => {
         'bolusAmount': bolusAmount,
@@ -205,9 +646,15 @@ class PumpTelemetry {
   final String? sensorBatteryLabel;
   final String? sensorDaysRemaining;
   final int? sensorMinutesLeft;
+  final String? sensorState;
+  final String? systemStatusMessage;
+  final bool isInsulinSuspended;
+  final String? suspensionReason;
+  final List<SensorAlert> sensorAlerts;
   final List<SgReading> sgHistory;
   final List<MealMarker> mealMarkers;
   final List<BolusMarker> bolusMarkers;
+  final List<BgReadingMarker> bgMarkers;
   final List<AutoBasalMarker> autoBasalMarkers;
   final String dataSource;
   final String? rawNotificationSummary;
@@ -226,9 +673,15 @@ class PumpTelemetry {
     this.sensorBatteryLabel,
     this.sensorDaysRemaining,
     this.sensorMinutesLeft,
+    this.sensorState,
+    this.systemStatusMessage,
+    this.isInsulinSuspended = false,
+    this.suspensionReason,
+    this.sensorAlerts = const [],
     required this.sgHistory,
     required this.mealMarkers,
     required this.bolusMarkers,
+    this.bgMarkers = const [],
     this.autoBasalMarkers = const [],
     required this.dataSource,
     this.rawNotificationSummary,
@@ -252,9 +705,15 @@ class PumpTelemetry {
       sensorBatteryLabel: null,
       sensorDaysRemaining: null,
       sensorMinutesLeft: null,
+      sensorState: null,
+      systemStatusMessage: null,
+      isInsulinSuspended: false,
+      suspensionReason: null,
+      sensorAlerts: const [],
       sgHistory: const [],
       mealMarkers: const [],
       bolusMarkers: const [],
+      bgMarkers: const [],
       autoBasalMarkers: const [],
       dataSource: dataSource,
       rawNotificationSummary: null,
@@ -268,6 +727,51 @@ class PumpTelemetry {
   String get trend => sgTrend;
   double? get iob => activeInsulin;
   double? get reservoirUnits => reservoirRemaining;
+
+  bool get hasActiveSensorFault =>
+      sensorAlerts.any((a) => a.invalidatesCurrentSg) ||
+      SensorAlert.isErrorSensorState(sensorState);
+
+  /// True when the 780G pump / SmartGuard has already suspended insulin delivery
+  /// (Suspend on Low, Suspend before Low, manual suspend, or SmartGuard zero basal).
+  bool get isPumpSuspended {
+    if (isInsulinSuspended) return true;
+    final sys = (systemStatusMessage ?? '').toUpperCase();
+    if (sys.contains('SUSPEND') || sys.contains('NO_DELIVERY')) return true;
+    if (sensorAlerts.any((a) => a.code.toUpperCase().contains('SUSPEND'))) {
+      return true;
+    }
+    return false;
+  }
+
+  String get suspensionDisplayPt {
+    if (!isPumpSuspended) return 'Administração ativa';
+    if (suspensionReason != null && suspensionReason!.trim().isNotEmpty) {
+      return suspensionReason!.trim();
+    }
+    final sys = (systemStatusMessage ?? '').toUpperCase();
+    if (sys.contains('SUSPENDED_ON_LOW') || sys.contains('LOW_SG_SUSPEND')) {
+      return 'Suspensão por baixa ativa';
+    }
+    if (sys.contains('SUSPENDED_BEFORE_LOW') || sys.contains('PREDICTED_LOW')) {
+      return 'Suspensão antes de baixa ativa';
+    }
+    return 'Insulina suspensa pela bomba';
+  }
+
+  SensorAlert? get primarySensorAlert {
+    if (sensorAlerts.isEmpty) return null;
+    for (final sev in [
+      SensorAlertSeverity.critical,
+      SensorAlertSeverity.warning,
+      SensorAlertSeverity.info,
+    ]) {
+      for (final alert in sensorAlerts) {
+        if (alert.severity == sev) return alert;
+      }
+    }
+    return sensorAlerts.first;
+  }
 
   bool isReadingStaleAt(DateTime now) {
     final dt = sgDateTime;
@@ -318,6 +822,9 @@ class PumpTelemetry {
   }
 
   String glycemicStatePt([TargetRangeConfig range = TargetRangeConfig.defaultRange]) {
+    if (hasActiveSensorFault && sgValue == null) {
+      return primarySensorAlert?.titlePt ?? 'Aviso do sensor';
+    }
     final sg = sgValue;
     if (sg == null || sg <= 0) return 'Sem leitura';
     if (sg < 54) return 'Muito baixa';
@@ -340,29 +847,129 @@ class PumpTelemetry {
 
   String? get lastCarbsDisplayTime => latestMealMarker?.displayTime;
 
-  double? get lastBolusUnits {
+  BolusMarker? get latestBolusMarker {
     if (bolusMarkers.isEmpty) return null;
     final sorted = List<BolusMarker>.from(bolusMarkers)
       ..sort((a, b) => b.timestamp.compareTo(a.timestamp));
-    return sorted.first.insulinUnits;
+    return sorted.first;
+  }
+
+  double? get lastBolusUnits => latestBolusMarker?.insulinUnits;
+
+  BgReadingMarker? get latestBgMarker {
+    if (bgMarkers.isEmpty) return null;
+    final sorted = List<BgReadingMarker>.from(bgMarkers)
+      ..sort((a, b) => b.timestamp.compareTo(a.timestamp));
+    return sorted.first;
   }
 
   List<SgReading> get _sortedValidSgs {
-    final valid = sgHistory.where((r) => r.sg >= 20 && r.sg <= 600).toList()
+    final valid = sgHistory
+        .where((r) => !r.hasSensorFault && r.sg >= 20 && r.sg <= 600)
+        .toList()
       ..sort((a, b) => a.timestamp.compareTo(b.timestamp));
     return valid;
   }
 
   int get totalValidSgCount => _sortedValidSgs.length;
 
-  /// Mean glucose over [sgHistory] (or filter window if passed).
-  double? meanGlucoseInWindow(Duration window, {DateTime? now}) {
+  List<SgReading> validSgsInWindow(Duration window, {DateTime? now}) {
     final ref = now ?? DateTime.now();
     final cutoff = ref.subtract(window);
-    final items = _sortedValidSgs.where((r) => !r.timestamp.isBefore(cutoff)).toList();
+    return _sortedValidSgs
+        .where((r) =>
+            !r.timestamp.isBefore(cutoff) &&
+            !r.timestamp.isAfter(ref.add(const Duration(minutes: 5))))
+        .toList();
+  }
+
+  /// Mean glucose over [window], strictly excluding sensor error/malfunction points.
+  double? meanGlucoseInWindow(Duration window, {DateTime? now}) {
+    final items = validSgsInWindow(window, now: now);
     if (items.isEmpty) return null;
     final sum = items.fold<int>(0, (acc, r) => acc + r.sg);
     return sum / items.length;
+  }
+
+  /// Estimated HbA1c % (GMI formula) ALWAYS computed over the last 30 days.
+  double? estimatedHbA1c30d({DateTime? now}) {
+    final mean30d = meanGlucoseInWindow(const Duration(days: 30), now: now);
+    if (mean30d == null) return null;
+    return 3.31 + (0.02392 * mean30d);
+  }
+
+  int sgCountInWindow(Duration window, {DateTime? now}) =>
+      validSgsInWindow(window, now: now).length;
+
+  Duration sgSpanInWindow(Duration window, {DateTime? now}) {
+    final items = validSgsInWindow(window, now: now);
+    if (items.length < 2) return Duration.zero;
+    return items.last.timestamp.difference(items.first.timestamp);
+  }
+
+  double? standardDeviationInWindow(Duration window, {DateTime? now}) {
+    final items = validSgsInWindow(window, now: now);
+    final mean = meanGlucoseInWindow(window, now: now);
+    if (items.isEmpty || mean == null) return null;
+    final variance = items.fold<double>(
+          0.0,
+          (acc, r) => acc + math.pow(r.sg - mean, 2).toDouble(),
+        ) /
+        items.length;
+    return math.sqrt(variance);
+  }
+
+  double? cvPercentInWindow(Duration window, {DateTime? now}) {
+    final sd = standardDeviationInWindow(window, now: now);
+    final mean = meanGlucoseInWindow(window, now: now);
+    if (sd == null || mean == null || mean <= 0) return null;
+    return (sd / mean) * 100.0;
+  }
+
+  List<BolusMarker> bolusesInWindow(Duration window, {DateTime? now}) {
+    final ref = now ?? DateTime.now();
+    final cutoff = ref.subtract(window);
+    final items = bolusMarkers
+        .where((b) =>
+            !b.timestamp.isBefore(cutoff) &&
+            !b.timestamp.isAfter(ref.add(const Duration(minutes: 5))))
+        .toList()
+      ..sort((a, b) => b.timestamp.compareTo(a.timestamp));
+    return items;
+  }
+
+  List<MealMarker> mealsInWindow(Duration window, {DateTime? now}) {
+    final ref = now ?? DateTime.now();
+    final cutoff = ref.subtract(window);
+    final items = mealMarkers
+        .where((m) =>
+            !m.timestamp.isBefore(cutoff) &&
+            !m.timestamp.isAfter(ref.add(const Duration(minutes: 5))))
+        .toList()
+      ..sort((a, b) => b.timestamp.compareTo(a.timestamp));
+    return items;
+  }
+
+  List<BgReadingMarker> bgReadingsInWindow(Duration window, {DateTime? now}) {
+    final ref = now ?? DateTime.now();
+    final cutoff = ref.subtract(window);
+    final items = bgMarkers
+        .where((b) =>
+            !b.timestamp.isBefore(cutoff) &&
+            !b.timestamp.isAfter(ref.add(const Duration(minutes: 5))))
+        .toList()
+      ..sort((a, b) => b.timestamp.compareTo(a.timestamp));
+    return items;
+  }
+
+  List<AutoBasalMarker> autoBasalsInWindow(Duration window, {DateTime? now}) {
+    final ref = now ?? DateTime.now();
+    final cutoff = ref.subtract(window);
+    return autoBasalMarkers
+        .where((b) =>
+            !b.timestamp.isBefore(cutoff) &&
+            !b.timestamp.isAfter(ref.add(const Duration(minutes: 5))))
+        .toList();
   }
 
   double? get meanGlucose {
@@ -392,11 +999,7 @@ class PumpTelemetry {
   }
 
   /// Estimated HbA1c % (GMI formula: 3.31 + 0.02392 * meanGlucoseMgDl).
-  double? get estimatedHbA1cPercent {
-    final mean = meanGlucose;
-    if (mean == null) return null;
-    return 3.31 + (0.02392 * mean);
-  }
+  double? get estimatedHbA1cPercent => estimatedHbA1c30d();
 
   /// Recent change between the last two consecutive valid readings IF separated by <= 15 minutes.
   int? get sgDelta {
@@ -516,6 +1119,7 @@ class PumpTelemetry {
 
   PumpTelemetry copyWith({
     int? sgValue,
+    bool clearSgValue = false,
     DateTime? sgDateTime,
     String? sgTrend,
     TelemetryOrigin? sgOrigin,
@@ -527,9 +1131,15 @@ class PumpTelemetry {
     String? sensorBatteryLabel,
     String? sensorDaysRemaining,
     int? sensorMinutesLeft,
+    String? sensorState,
+    String? systemStatusMessage,
+    bool? isInsulinSuspended,
+    String? suspensionReason,
+    List<SensorAlert>? sensorAlerts,
     List<SgReading>? sgHistory,
     List<MealMarker>? mealMarkers,
     List<BolusMarker>? bolusMarkers,
+    List<BgReadingMarker>? bgMarkers,
     List<AutoBasalMarker>? autoBasalMarkers,
     String? dataSource,
     String? rawNotificationSummary,
@@ -538,7 +1148,7 @@ class PumpTelemetry {
     bool clearError = false,
   }) {
     return PumpTelemetry(
-      sgValue: sgValue ?? this.sgValue,
+      sgValue: clearSgValue ? null : (sgValue ?? this.sgValue),
       sgDateTime: sgDateTime ?? this.sgDateTime,
       sgTrend: sgTrend ?? this.sgTrend,
       sgOrigin: sgOrigin ?? this.sgOrigin,
@@ -551,9 +1161,15 @@ class PumpTelemetry {
       sensorBatteryLabel: sensorBatteryLabel ?? this.sensorBatteryLabel,
       sensorDaysRemaining: sensorDaysRemaining ?? this.sensorDaysRemaining,
       sensorMinutesLeft: sensorMinutesLeft ?? this.sensorMinutesLeft,
+      sensorState: sensorState ?? this.sensorState,
+      systemStatusMessage: systemStatusMessage ?? this.systemStatusMessage,
+      isInsulinSuspended: isInsulinSuspended ?? this.isInsulinSuspended,
+      suspensionReason: suspensionReason ?? this.suspensionReason,
+      sensorAlerts: sensorAlerts ?? this.sensorAlerts,
       sgHistory: sgHistory ?? this.sgHistory,
       mealMarkers: mealMarkers ?? this.mealMarkers,
       bolusMarkers: bolusMarkers ?? this.bolusMarkers,
+      bgMarkers: bgMarkers ?? this.bgMarkers,
       autoBasalMarkers: autoBasalMarkers ?? this.autoBasalMarkers,
       dataSource: dataSource ?? this.dataSource,
       rawNotificationSummary:
@@ -581,9 +1197,16 @@ class PumpTelemetry {
         if (sensorDaysRemaining != null)
           'sensorDaysRemaining': sensorDaysRemaining,
         if (sensorMinutesLeft != null) 'sensorMinutesLeft': sensorMinutesLeft,
+        if (sensorState != null) 'sensorState': sensorState,
+        if (systemStatusMessage != null)
+          'systemStatusMessage': systemStatusMessage,
+        'isInsulinSuspended': isInsulinSuspended,
+        if (suspensionReason != null) 'suspensionReason': suspensionReason,
+        'sensorAlerts': sensorAlerts.map((e) => e.toJson()).toList(),
         'sgHistory': sgHistory.map((e) => e.toJson()).toList(),
         'mealMarkers': mealMarkers.map((e) => e.toJson()).toList(),
         'bolusMarkers': bolusMarkers.map((e) => e.toJson()).toList(),
+        'bgMarkers': bgMarkers.map((e) => e.toJson()).toList(),
         'autoBasalMarkers': autoBasalMarkers.map((e) => e.toJson()).toList(),
         'dataSource': dataSource,
         if (rawNotificationSummary != null)
@@ -608,6 +1231,13 @@ class PumpTelemetry {
       sensorBatteryLabel: json['sensorBatteryLabel']?.toString(),
       sensorDaysRemaining: json['sensorDaysRemaining']?.toString(),
       sensorMinutesLeft: (json['sensorMinutesLeft'] as num?)?.toInt(),
+      sensorState: json['sensorState']?.toString(),
+      systemStatusMessage: json['systemStatusMessage']?.toString(),
+      isInsulinSuspended: json['isInsulinSuspended'] == true,
+      suspensionReason: json['suspensionReason']?.toString(),
+      sensorAlerts: (json['sensorAlerts'] as List<dynamic>? ?? [])
+          .map((e) => SensorAlert.fromJson(Map<String, dynamic>.from(e as Map)))
+          .toList(),
       sgHistory: (json['sgHistory'] as List<dynamic>? ?? [])
           .map((e) => SgReading.fromJson(Map<String, dynamic>.from(e as Map)))
           .toList(),
@@ -616,6 +1246,10 @@ class PumpTelemetry {
           .toList(),
       bolusMarkers: (json['bolusMarkers'] as List<dynamic>? ?? [])
           .map((e) => BolusMarker.fromJson(Map<String, dynamic>.from(e as Map)))
+          .toList(),
+      bgMarkers: (json['bgMarkers'] as List<dynamic>? ?? [])
+          .map((e) =>
+              BgReadingMarker.fromJson(Map<String, dynamic>.from(e as Map)))
           .toList(),
       autoBasalMarkers: (json['autoBasalMarkers'] as List<dynamic>? ?? [])
           .map((e) =>

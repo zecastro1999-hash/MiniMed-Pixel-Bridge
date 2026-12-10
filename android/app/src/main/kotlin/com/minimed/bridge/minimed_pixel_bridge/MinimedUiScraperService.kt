@@ -88,9 +88,12 @@ class MinimedUiScraperService : AccessibilityService() {
     private fun parseAndPersistNodes(nodes: List<String>, pkg: String, nowMs: Long) {
         val joined = nodes.joinToString(" | ")
 
-        val sgValue = extractSg(nodes)
+        val (sensorWarningCode, sensorWarningText, invalidatesSg) = extractSensorWarning(nodes)
+        val sgValue = if (invalidatesSg) null else extractSg(nodes)
         val iobValue = extractIob(nodes)
         val (carbsGrams, carbsTime) = extractMealCarbs(nodes)
+        val (bolusUnits, bolusTime, bolusType) = extractBolus(nodes)
+        val (manualBgValue, manualBgTime, manualBgIsCal) = extractManualBg(nodes)
         val reservoirUnits = extractReservoir(nodes)
         val (pumpBatteryLabel, pumpBatteryPercent) = extractPumpBattery(nodes)
         val sensorBattery = extractSensorBattery(nodes)
@@ -99,6 +102,16 @@ class MinimedUiScraperService : AccessibilityService() {
         val widgetPrefs = HomeWidgetPlugin.getData(applicationContext)
         val editor = widgetPrefs.edit()
         val timeFormatted = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(nowMs))
+
+        if (sensorWarningCode != null) {
+            editor.putString("sensor_warning_code", sensorWarningCode)
+            editor.putString("sensor_warning_text", sensorWarningText ?: sensorWarningCode)
+            editor.putLong("sensor_warning_ts", nowMs)
+        } else if (sgValue != null) {
+            editor.remove("sensor_warning_code")
+            editor.remove("sensor_warning_text")
+            editor.remove("sensor_warning_ts")
+        }
 
         if (sgValue != null) {
             editor.putString("sg_value", sgValue.toString())
@@ -121,6 +134,18 @@ class MinimedUiScraperService : AccessibilityService() {
             if (carbsTime != null) {
                 editor.putString("last_carbs_time", carbsTime)
             }
+        }
+
+        if (bolusUnits != null) {
+            editor.putString("last_bolus_units", bolusUnits.toString())
+            if (bolusTime != null) editor.putString("last_bolus_time", bolusTime)
+            if (bolusType != null) editor.putString("last_bolus_type", bolusType)
+        }
+
+        if (manualBgValue != null) {
+            editor.putInt("last_bg_value", manualBgValue)
+            if (manualBgTime != null) editor.putString("last_bg_time", manualBgTime)
+            editor.putBoolean("last_bg_is_cal", manualBgIsCal)
         }
 
         if (reservoirUnits != null) {
@@ -159,6 +184,14 @@ class MinimedUiScraperService : AccessibilityService() {
         if (iobValue != null) payload["activeInsulin"] = iobValue
         if (carbsGrams != null) payload["carbsGrams"] = carbsGrams
         if (carbsTime != null) payload["carbsTime"] = carbsTime
+        if (bolusUnits != null) payload["bolusUnits"] = bolusUnits
+        if (bolusTime != null) payload["bolusTime"] = bolusTime
+        if (bolusType != null) payload["bolusType"] = bolusType
+        if (manualBgValue != null) payload["manualBgValue"] = manualBgValue
+        if (manualBgTime != null) payload["manualBgTime"] = manualBgTime
+        if (manualBgValue != null) payload["manualBgIsCal"] = manualBgIsCal
+        if (sensorWarningCode != null) payload["sensorWarningCode"] = sensorWarningCode
+        if (sensorWarningText != null) payload["sensorWarningText"] = sensorWarningText
         if (reservoirUnits != null) payload["reservoirUnits"] = reservoirUnits
         if (pumpBatteryLabel != null) payload["pumpBatteryLabel"] = pumpBatteryLabel
         if (pumpBatteryPercent != null) payload["pumpBatteryPercent"] = pumpBatteryPercent
@@ -170,6 +203,120 @@ class MinimedUiScraperService : AccessibilityService() {
         }
 
         NotificationBridge.emitNotification(payload.filterValues { it != null }.mapValues { it.value!! })
+    }
+
+    private fun extractSensorWarning(nodes: List<String>): Triple<String?, String?, Boolean> {
+        for (node in nodes) {
+            val l = node.lowercase(Locale.getDefault())
+            when {
+                l.contains("atualizar sensor") || l.contains("a atualizar o sensor") ||
+                    l.contains("sensor a atualizar") || l.contains("sensor updating") ||
+                    l.contains("updating sensor") ->
+                    return Triple("SENSOR_UPDATING", "Atualizar sensor", true)
+                l.contains("mudar sensor") || l.contains("mudar o sensor") ||
+                    l.contains("substituir sensor") || l.contains("substituir o sensor") ||
+                    l.contains("change sensor") || l.contains("replace sensor") ||
+                    l.contains("sensor expirado") || l.contains("fim do sensor") ||
+                    l.contains("sensor expired") ->
+                    return Triple("CHANGE_SENSOR", "Mudar sensor", true)
+                l.contains("aquecimento") || l.contains("a aquecer") ||
+                    l.contains("warm up") || l.contains("warm-up") || l.contains("warming up") ->
+                    return Triple("WARM_UP", "Sensor a aquecer", true)
+                l.contains("calibração não aceite") || l.contains("calibracao nao aceite") ||
+                    l.contains("calibration not accepted") ->
+                    return Triple("CAL_ERROR", "Calibração não aceite", true)
+                l.contains("calibração necessária") || l.contains("calibracao necessaria") ||
+                    l.contains("calibrar agora") || l.contains("inserir gs") ||
+                    l.contains("bg required") || l.contains("calibration required") ->
+                    return Triple("CALIBRATION_REQUIRED", "Calibração necessária", false)
+                l.contains("sinal do sensor perdido") || l.contains("perda de sinal") ||
+                    l.contains("lost sensor signal") || l.contains("sem sinal do sensor") ->
+                    return Triple("LOST_SENSOR_SIGNAL", "Sinal do sensor perdido", true)
+                l.contains("erro do sensor") || l.contains("erro no sensor") ||
+                    l.contains("falha do sensor") || l.contains("sensor error") ->
+                    return Triple("SENSOR_ERROR", "Erro no sensor", true)
+                l.contains("suspensão antes de baixa") || l.contains("suspensao antes de baixa") ||
+                    l.contains("suspend before low") ->
+                    return Triple("SUSPENDED_BEFORE_LOW", "Suspensão antes de baixa", false)
+                l.contains("suspensão por baixa") || l.contains("suspensao por baixa") ||
+                    l.contains("insulina suspensa") || l.contains("suspend on low") ||
+                    l.contains("insulin suspended") ->
+                    return Triple("SUSPENDED_ON_LOW", "Insulina suspensa", false)
+            }
+        }
+        return Triple(null, null, false)
+    }
+
+    private fun extractBolus(nodes: List<String>): Triple<Double?, String?, String?> {
+        for (i in nodes.indices) {
+            val lower = nodes[i].lowercase(Locale.getDefault())
+            if ((lower.contains("bólus") || lower.contains("bolus") ||
+                    lower.contains("autocorreção") || lower.contains("autocorrecao") ||
+                    lower.contains("autocorrection")) &&
+                !lower.contains("insulina ativa") && !lower.contains("active insulin")
+            ) {
+                var foundUnits: Double? = null
+                var foundTime: String? = null
+                val bolusType = if (lower.contains("auto")) "AUTOCORRECTION" else "MANUAL"
+                val start = maxOf(0, i - 1)
+                val end = minOf(nodes.lastIndex, i + 4)
+                for (j in start..end) {
+                    val candidate = nodes[j]
+                    if (foundUnits == null) {
+                        UNITS_REGEX.find(candidate)?.let { m ->
+                            val parsed = m.groupValues[1].replace(',', '.').toDoubleOrNull()
+                            if (parsed != null && parsed > 0.0 && parsed <= 50.0) {
+                                foundUnits = parsed
+                            }
+                        }
+                    }
+                    if (foundTime == null) {
+                        TIME_REGEX.find(candidate)?.let { m ->
+                            foundTime = m.value
+                        }
+                    }
+                }
+                if (foundUnits != null) {
+                    return Triple(foundUnits, foundTime, bolusType)
+                }
+            }
+        }
+        return Triple(null, null, null)
+    }
+
+    private fun extractManualBg(nodes: List<String>): Triple<Int?, String?, Boolean> {
+        for (i in nodes.indices) {
+            val lower = nodes[i].lowercase(Locale.getDefault())
+            if (lower.contains("medidor") || lower.contains("glicemia capilar") ||
+                lower.contains("calibração") || lower.contains("calibracao") ||
+                lower.contains("meter") || lower.contains("fingerstick") ||
+                Regex("""\b(gs|bg)\b""").containsMatchIn(lower)
+            ) {
+                var foundBg: Int? = null
+                var foundTime: String? = null
+                val isCal = lower.contains("calibr")
+                val start = maxOf(0, i - 1)
+                val end = minOf(nodes.lastIndex, i + 3)
+                for (j in start..end) {
+                    val candidate = nodes[j]
+                    if (foundBg == null) {
+                        SG_WITH_UNIT_REGEX.find(candidate)?.let { m ->
+                            val v = m.groupValues[1].toIntOrNull()
+                            if (v != null && v in 20..600) foundBg = v
+                        }
+                    }
+                    if (foundTime == null) {
+                        TIME_REGEX.find(candidate)?.let { m ->
+                            foundTime = m.value
+                        }
+                    }
+                }
+                if (foundBg != null) {
+                    return Triple(foundBg, foundTime, isCal)
+                }
+            }
+        }
+        return Triple(null, null, false)
     }
 
     private fun extractSg(nodes: List<String>): Int? {
@@ -236,7 +383,9 @@ class MinimedUiScraperService : AccessibilityService() {
         for (i in nodes.indices) {
             val lower = nodes[i].lowercase(Locale.getDefault())
             if (lower.contains("refeição") || lower.contains("refeicao") ||
-                lower.contains("meal") || lower.contains("hidratos") || lower.contains("carbs")
+                lower.contains("meal") || lower.contains("hidratos") ||
+                lower.contains("carbs") || lower.contains("bolo alimentar") ||
+                Regex("""\bhc\b""").containsMatchIn(lower)
             ) {
                 var foundCarbs: Double? = null
                 var foundTime: String? = null

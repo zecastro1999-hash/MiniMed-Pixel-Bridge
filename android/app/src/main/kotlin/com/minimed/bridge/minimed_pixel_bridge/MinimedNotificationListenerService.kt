@@ -127,7 +127,33 @@ class MinimedNotificationListenerService : NotificationListenerService() {
             .filter { it.isNotEmpty() }
             .joinToString(" | ")
 
-        val sgValue = parseSgValue(title) ?: parseSgValue(combined)
+        val lowerCombined = combined.lowercase(Locale.getDefault())
+        val (sensorWarningCode, sensorWarningText, invalidatesSg) = when {
+            lowerCombined.contains("atualizar sensor") || lowerCombined.contains("sensor updating") ||
+                lowerCombined.contains("a atualizar o sensor") ->
+                Triple("SENSOR_UPDATING", "Atualizar sensor", true)
+            lowerCombined.contains("mudar sensor") || lowerCombined.contains("mudar o sensor") ||
+                lowerCombined.contains("substituir sensor") || lowerCombined.contains("change sensor") ||
+                lowerCombined.contains("replace sensor") || lowerCombined.contains("sensor expirado") ||
+                lowerCombined.contains("sensor expired") ->
+                Triple("CHANGE_SENSOR", "Mudar sensor", true)
+            lowerCombined.contains("aquecimento") || lowerCombined.contains("a aquecer") ||
+                lowerCombined.contains("warm up") || lowerCombined.contains("warm-up") ->
+                Triple("WARM_UP", "Sensor a aquecer", true)
+            lowerCombined.contains("calibração necessária") || lowerCombined.contains("calibracao necessaria") ||
+                lowerCombined.contains("calibrar") || lowerCombined.contains("inserir gs") ||
+                lowerCombined.contains("bg required") || lowerCombined.contains("calibration required") ->
+                Triple("CALIBRATION_REQUIRED", "Calibração necessária", false)
+            lowerCombined.contains("sinal do sensor perdido") || lowerCombined.contains("perda de sinal") ||
+                lowerCombined.contains("lost sensor signal") ->
+                Triple("LOST_SENSOR_SIGNAL", "Sinal do sensor perdido", true)
+            lowerCombined.contains("erro do sensor") || lowerCombined.contains("erro no sensor") ||
+                lowerCombined.contains("falha do sensor") || lowerCombined.contains("sensor error") ->
+                Triple("SENSOR_ERROR", "Erro no sensor", true)
+            else -> Triple<String?, String?, Boolean>(null, null, false)
+        }
+
+        val sgValue = if (invalidatesSg) null else (parseSgValue(title) ?: parseSgValue(combined))
         val iobValue = parseIobValue(text) ?: parseIobValue(combined)
         val (trendCode, trendArrow) = parseTrend(combined)
 
@@ -142,6 +168,16 @@ class MinimedNotificationListenerService : NotificationListenerService() {
 
         val widgetPrefs = HomeWidgetPlugin.getData(applicationContext)
         val editor = widgetPrefs.edit()
+
+        if (sensorWarningCode != null) {
+            editor.putString("sensor_warning_code", sensorWarningCode)
+            editor.putString("sensor_warning_text", sensorWarningText ?: sensorWarningCode)
+            editor.putLong("sensor_warning_ts", eventTimeMs)
+        } else if (sgValue != null) {
+            editor.remove("sensor_warning_code")
+            editor.remove("sensor_warning_text")
+            editor.remove("sensor_warning_ts")
+        }
 
         if (sgValue != null) {
             editor.putString("sg_value", sgValue.toString())
@@ -173,6 +209,8 @@ class MinimedNotificationListenerService : NotificationListenerService() {
         payload["trendArrow"] = trendArrow
         if (sgValue != null) payload["sg"] = sgValue
         if (iobValue != null) payload["activeInsulin"] = iobValue
+        if (sensorWarningCode != null) payload["sensorWarningCode"] = sensorWarningCode
+        if (sensorWarningText != null) payload["sensorWarningText"] = sensorWarningText
 
         NotificationBridge.emitNotification(payload)
         return payload

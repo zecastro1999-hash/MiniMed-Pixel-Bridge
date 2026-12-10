@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.net.Uri
 import android.os.Build
 import android.util.Log
 import androidx.core.app.NotificationCompat
@@ -34,7 +35,13 @@ object MinimedRichNotificationService {
     private const val TAG = "MinimedRichNotif"
     private const val CHANNEL_ID = "minimed_780g_live_telemetry"
     private const val CHANNEL_NAME = "MiniMed 780G Telemetria Contínua"
+    private const val ALERT_CHANNEL_ID = "minimed_780g_drop_alerts"
+    private const val ALERT_CHANNEL_NAME = "MiniMed 780G Alertas de Descida"
+    private const val EMERGENCY_CHANNEL_ID = "minimed_780g_emergency_sos"
+    private const val EMERGENCY_CHANNEL_NAME = "MiniMed 780G Emergência SOS"
     private const val NOTIFICATION_ID = 7801
+    private const val DROP_ALERT_NOTIFICATION_ID = 7802
+    private const val EMERGENCY_NOTIFICATION_ID = 7803
     private const val STALE_THRESHOLD_MINUTES = 15
     private const val PREDICTION_MATCH_WINDOW_MS = 360_000L // 6 min
     private const val PREDICTION_MAX_AGE_MINUTES = 12
@@ -81,6 +88,9 @@ object MinimedRichNotificationService {
         val targetLow = (prefs.getString("target_low_mgdl", null)?.toIntOrNull() ?: 70).coerceIn(50, 120)
         val targetHigh = (prefs.getString("target_high_mgdl", null)?.toIntOrNull() ?: 180).coerceIn(120, 300)
         val reauthRequired = prefs.getString("carelink_reauth_required", "false") == "true"
+        val sensorAlertTitle = prefs.getString("sensor_alert_title", null)?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: prefs.getString("sensor_warning_text", null)?.trim()?.takeIf { it.isNotEmpty() }
 
         val content = buildNotificationContent(
             sgValue = sgInt,
@@ -94,7 +104,8 @@ object MinimedRichNotificationService {
             nowMs = System.currentTimeMillis(),
             targetLowMgDl = targetLow,
             targetHighMgDl = targetHigh,
-            careLinkReauthRequired = reauthRequired
+            careLinkReauthRequired = reauthRequired,
+            sensorAlertTitle = sensorAlertTitle
         )
 
         val launchIntent = Intent(context, MainActivity::class.java).apply {
@@ -110,8 +121,8 @@ object MinimedRichNotificationService {
         val builder = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_minimed)
             .setColor(
-                if (content.isAlert) Color.parseColor("#FFFFB4AB")
-                else Color.parseColor("#FFCCA7")
+                if (content.isAlert) Color.parseColor("#FFFF8A80")
+                else Color.parseColor("#FFFFCCA7")
             )
             .setContentTitle(content.title)
             .setContentText(content.compactBody)
@@ -144,6 +155,120 @@ object MinimedRichNotificationService {
         }
     }
 
+    fun showProactiveDropAlert(context: Context, title: String, body: String) {
+        if (!hasNotificationPermission(context)) return
+        ensureAlertChannel(context)
+
+        val launchIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            context,
+            DROP_ALERT_NOTIFICATION_ID,
+            launchIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val builder = NotificationCompat.Builder(context, ALERT_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_minimed)
+            .setColor(Color.parseColor("#FFFF8A80"))
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setContentIntent(pendingIntent)
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+
+        try {
+            NotificationManagerCompat.from(context).notify(DROP_ALERT_NOTIFICATION_ID, builder.build())
+        } catch (se: SecurityException) {
+            Log.w(TAG, "Drop alert notification permission unavailable")
+        }
+    }
+
+    fun showEmergencyAlarmNotification(context: Context, title: String, body: String) {
+        if (!hasNotificationPermission(context)) return
+        ensureEmergencyChannel(context)
+
+        val launchIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val launchPi = PendingIntent.getActivity(
+            context,
+            EMERGENCY_NOTIFICATION_ID,
+            launchIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val dial112Intent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:112")).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+        }
+        val dial112Pi = PendingIntent.getActivity(
+            context,
+            EMERGENCY_NOTIFICATION_ID + 1,
+            dial112Intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val builder = NotificationCompat.Builder(context, EMERGENCY_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_minimed)
+            .setColor(Color.parseColor("#FFFF5252"))
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setContentIntent(launchPi)
+            .addAction(0, "Ligar 112", dial112Pi)
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setAutoCancel(false)
+
+        try {
+            NotificationManagerCompat.from(context).notify(EMERGENCY_NOTIFICATION_ID, builder.build())
+        } catch (se: SecurityException) {
+            Log.w(TAG, "Emergency notification permission unavailable")
+        }
+    }
+
+    private fun ensureEmergencyChannel(context: Context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (manager.getNotificationChannel(EMERGENCY_CHANNEL_ID) == null) {
+                val channel = NotificationChannel(
+                    EMERGENCY_CHANNEL_ID,
+                    EMERGENCY_CHANNEL_NAME,
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    description = "Alertas críticos de hipoglicemia grave / SOS com acesso rápido ao 112"
+                    enableVibration(true)
+                    vibrationPattern = longArrayOf(0, 600, 250, 600, 250, 800)
+                    lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                }
+                manager.createNotificationChannel(channel)
+            }
+        }
+    }
+
+    private fun ensureAlertChannel(context: Context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (manager.getNotificationChannel(ALERT_CHANNEL_ID) == null) {
+                val channel = NotificationChannel(
+                    ALERT_CHANNEL_ID,
+                    ALERT_CHANNEL_NAME,
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    description = "Avisos proativos do Assistente MiniMed 780G quando a glicose está a descer"
+                    enableVibration(true)
+                    lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                }
+                manager.createNotificationChannel(channel)
+            }
+        }
+    }
+
     internal fun buildNotificationContent(
         sgValue: Int?,
         trendCode: String?,
@@ -156,7 +281,8 @@ object MinimedRichNotificationService {
         nowMs: Long,
         targetLowMgDl: Int = 70,
         targetHighMgDl: Int = 180,
-        careLinkReauthRequired: Boolean = false
+        careLinkReauthRequired: Boolean = false,
+        sensorAlertTitle: String? = null
     ): NotificationContent {
         val validSg = sgValue?.takeIf { it in 20..600 }
         val resolvedArrow = resolveTrendArrow(trendCode, trendArrow)
@@ -177,9 +303,11 @@ object MinimedRichNotificationService {
 
         val lowThreshold = targetLowMgDl.coerceIn(54, 120)
         val severeHighThreshold = max(250, targetHighMgDl + 50)
+        val cleanSensorAlert = sensorAlertTitle?.trim()?.takeIf { it.isNotEmpty() }
 
         // Strict single highest-priority alert evaluation using ONLY real measured data (never predictions).
         val alertMessage: String? = when {
+            cleanSensorAlert != null -> "⚠️ $cleanSensorAlert"
             validSg == null -> {
                 if (careLinkReauthRequired) {
                     "⚠️ Sessão CareLink expirada — autenticar"

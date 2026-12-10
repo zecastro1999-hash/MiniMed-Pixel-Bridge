@@ -5,12 +5,16 @@ import android.app.Activity
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
+import android.telephony.SmsManager
 import android.text.TextUtils
+import android.view.WindowManager
 import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import es.antonborri.home_widget.HomeWidgetPlugin
 import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -146,6 +150,158 @@ class MainActivity : FlutterFragmentActivity() {
                         MinimedRichNotificationService.showOrUpdate(applicationContext)
                         result.success(true)
                     }
+                    "getBundledGeminiApiKey" -> {
+                        val key = BuildConfig.GEMINI_API_KEY.trim()
+                        result.success(if (key.isNotEmpty()) key else null)
+                    }
+                    "showProactiveDropAlert" -> {
+                        val title = call.argument<String>("title") ?: "Alerta MiniMed 780G"
+                        val body = call.argument<String>("body") ?: ""
+                        if (body.isNotEmpty()) {
+                            MinimedRichNotificationService.showProactiveDropAlert(
+                                applicationContext,
+                                title,
+                                body
+                            )
+                        }
+                        result.success(true)
+                    }
+                    "getDefaultEmergencyContacts" -> {
+                        val contacts = mutableListOf<Map<String, String>>()
+                        val mom = BuildConfig.EMERGENCY_MOM_PHONE.trim()
+                        val dad = BuildConfig.EMERGENCY_DAD_PHONE.trim()
+                        if (mom.isNotEmpty()) {
+                            contacts.add(mapOf("name" to "Mãe", "phone" to mom))
+                        }
+                        if (dad.isNotEmpty()) {
+                            contacts.add(mapOf("name" to "Pai", "phone" to dad))
+                        }
+                        result.success(contacts)
+                    }
+                    "isSendSmsPermissionGranted" -> {
+                        val granted = ContextCompat.checkSelfPermission(
+                            applicationContext,
+                            Manifest.permission.SEND_SMS
+                        ) == PackageManager.PERMISSION_GRANTED
+                        result.success(granted)
+                    }
+                    "requestSendSmsPermission" -> {
+                        ActivityCompat.requestPermissions(
+                            this,
+                            arrayOf(Manifest.permission.SEND_SMS),
+                            9044
+                        )
+                        result.success(true)
+                    }
+                    "sendEmergencySms" -> {
+                        val phone = call.argument<String>("phone")?.trim() ?: ""
+                        val message = call.argument<String>("message")?.trim() ?: ""
+                        if (phone.isEmpty() || message.isEmpty()) {
+                            result.success(false)
+                            return@setMethodCallHandler
+                        }
+                        val hasPerm = ContextCompat.checkSelfPermission(
+                            applicationContext,
+                            Manifest.permission.SEND_SMS
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (!hasPerm) {
+                            result.error("SMS_PERMISSION_DENIED", "Permissão SEND_SMS não concedida", null)
+                            return@setMethodCallHandler
+                        }
+                        try {
+                            val smsManager: SmsManager? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                applicationContext.getSystemService(SmsManager::class.java)
+                            } else {
+                                @Suppress("DEPRECATION")
+                                SmsManager.getDefault()
+                            }
+                            if (smsManager == null) {
+                                result.error("SMS_UNAVAILABLE", "SmsManager indisponível", null)
+                                return@setMethodCallHandler
+                            }
+                            val parts = smsManager.divideMessage(message)
+                            if (parts.size > 1) {
+                                smsManager.sendMultipartTextMessage(phone, null, parts, null, null)
+                            } else {
+                                smsManager.sendTextMessage(phone, null, message, null, null)
+                            }
+                            result.success(true)
+                        } catch (e: Exception) {
+                            result.error("SMS_SEND_FAILED", e.message, null)
+                        }
+                    }
+                    "dialEmergency112" -> {
+                        try {
+                            val dialIntent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:112")).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            startActivity(dialIntent)
+                            result.success(true)
+                        } catch (e: Exception) {
+                            result.error("DIAL_ERROR", e.message, null)
+                        }
+                    }
+                    "showEmergencyAlarmNotification" -> {
+                        val title = call.argument<String>("title") ?: "🚨 EMERGÊNCIA HIPOGLICEMIA — Zé"
+                        val body = call.argument<String>("body") ?: ""
+                        MinimedRichNotificationService.showEmergencyAlarmNotification(
+                            applicationContext,
+                            title,
+                            body
+                        )
+                        result.success(true)
+                    }
+                    "isLocationPermissionGranted" -> {
+                        result.success(EmergencyAudioHelper.hasLocationPermission(applicationContext))
+                    }
+                    "requestLocationPermission" -> {
+                        ActivityCompat.requestPermissions(
+                            this,
+                            arrayOf(
+                                Manifest.permission.ACCESS_FINE_LOCATION,
+                                Manifest.permission.ACCESS_COARSE_LOCATION
+                            ),
+                            9045
+                        )
+                        result.success(true)
+                    }
+                    "getEmergencyLocation" -> {
+                        Thread {
+                            val loc = EmergencyAudioHelper.getBestLastLocation(applicationContext)
+                            runOnUiThread {
+                                result.success(loc)
+                            }
+                        }.start()
+                    }
+                    "startEmergencySiren" -> {
+                        val seconds = call.argument<Int>("durationSeconds") ?: 15
+                        EmergencyAudioHelper.startMaxVolumeSiren(applicationContext, seconds)
+                        result.success(true)
+                    }
+                    "stopEmergencySiren" -> {
+                        EmergencyAudioHelper.stopSiren(applicationContext)
+                        result.success(true)
+                    }
+                    "speakEmergencyVoice" -> {
+                        val text = call.argument<String>("text") ?: ""
+                        EmergencyAudioHelper.speakEmergencyVoicePt(applicationContext, text)
+                        result.success(true)
+                    }
+                    "stopEmergencyVoice" -> {
+                        EmergencyAudioHelper.stopVoice(applicationContext)
+                        result.success(true)
+                    }
+                    "setKeepScreenOn" -> {
+                        val enable = call.argument<Boolean>("enable") ?: false
+                        runOnUiThread {
+                            if (enable) {
+                                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                            } else {
+                                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                            }
+                        }
+                        result.success(true)
+                    }
                     "clearLocalBridgeState" -> {
                         HomeWidgetPlugin.getData(applicationContext).edit().clear().apply()
                         MinimedWidgetProvider.updateAllWidgets(applicationContext)
@@ -209,6 +365,18 @@ class MainActivity : FlutterFragmentActivity() {
         }
         val tsStr = prefs.getString("last_timestamp_ms", null)
 
+        val lastBolusUnitsStr = prefs.getString("last_bolus_units", null)
+        val lastBgVal = if (prefs.contains("last_bg_value")) {
+            prefs.getInt("last_bg_value", -1).let { if (it in 20..600) it else null }
+        } else {
+            null
+        }
+        val sensorWarnTs = if (prefs.contains("sensor_warning_ts")) {
+            prefs.getLong("sensor_warning_ts", 0L).let { if (it > 0L) it else null }
+        } else {
+            null
+        }
+
         return mapOf(
             "sgValue" to sgStr?.toIntOrNull(),
             "sgTrend" to prefs.getString("sg_trend", null),
@@ -216,6 +384,15 @@ class MainActivity : FlutterFragmentActivity() {
             "activeInsulin" to iobNumStr?.toDoubleOrNull(),
             "lastCarbsGrams" to carbsGramsStr?.toDoubleOrNull(),
             "lastCarbsTime" to prefs.getString("last_carbs_time", null),
+            "lastBolusUnits" to lastBolusUnitsStr?.toDoubleOrNull(),
+            "lastBolusTime" to prefs.getString("last_bolus_time", null),
+            "lastBolusType" to prefs.getString("last_bolus_type", null),
+            "lastBgValue" to lastBgVal,
+            "lastBgTime" to prefs.getString("last_bg_time", null),
+            "lastBgIsCal" to prefs.getBoolean("last_bg_is_cal", false),
+            "sensorWarningCode" to prefs.getString("sensor_warning_code", null),
+            "sensorWarningText" to prefs.getString("sensor_warning_text", null),
+            "sensorWarningTs" to sensorWarnTs,
             "reservoirRemaining" to reservoirNumStr?.toDoubleOrNull(),
             "pumpBatteryLabel" to batteryLabel,
             "pumpBatteryPercent" to batteryPct,

@@ -1,10 +1,11 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import '../main.dart';
 import '../models/pump_telemetry.dart';
 import '../services/carelink_service.dart';
+import '../services/gemini_assistant_service.dart';
 import '../services/notification_service.dart';
+import '../theme/app_theme.dart';
 
 Future<void> showTargetRangeSheet({
   required BuildContext context,
@@ -13,14 +14,17 @@ Future<void> showTargetRangeSheet({
 }) async {
   int low = currentRange.lowMgDl;
   int high = currentRange.highMgDl;
+  final rootPalette = AppPalette.of(context);
 
   await showModalBottomSheet<void>(
     context: context,
-    backgroundColor: EspressoPalette.cardEspresso,
+    backgroundColor: rootPalette.cardPrimary,
     shape: const RoundedRectangleBorder(
       borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
     ),
     builder: (ctx) {
+      final p = AppPalette.of(ctx);
+      final tt = Theme.of(ctx).textTheme;
       return StatefulBuilder(
         builder: (ctx, setModalState) {
           return Padding(
@@ -29,38 +33,28 @@ Future<void> showTargetRangeSheet({
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text(
+                Text(
                   'Intervalo-alvo de glicose',
-                  style: TextStyle(
-                    fontSize: 18,
-                    fontWeight: FontWeight.w700,
-                    color: EspressoPalette.creamText,
-                  ),
+                  style: tt.titleLarge,
                 ),
                 const SizedBox(height: 6),
-                const Text(
+                Text(
                   'Personaliza os limites do Tempo no alvo (predefinição clínica: 70–180 mg/dL, inclusive).',
-                  style: TextStyle(
-                    fontSize: 12.5,
-                    color: EspressoPalette.sandAccent,
-                  ),
+                  style: tt.bodySmall,
                 ),
                 const SizedBox(height: 20),
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    const Text(
+                    Text(
                       'Limite inferior',
-                      style: TextStyle(
-                        color: EspressoPalette.creamText,
-                        fontWeight: FontWeight.w600,
-                      ),
+                      style: tt.bodyLarge!.copyWith(fontWeight: FontWeight.w600),
                     ),
                     Text(
                       '$low mg/dL',
-                      style: const TextStyle(
-                        color: EspressoPalette.peachAccent,
-                        fontWeight: FontWeight.w700,
+                      style: tt.labelLarge!.copyWith(
+                        color: p.accent,
+                        fontFeatures: const [FontFeature.tabularFigures()],
                       ),
                     ),
                   ],
@@ -70,7 +64,7 @@ Future<void> showTargetRangeSheet({
                   min: 55,
                   max: 110,
                   divisions: 11,
-                  activeColor: EspressoPalette.peachAccent,
+                  activeColor: p.accent,
                   onChanged: (v) {
                     setModalState(() {
                       low = v.round();
@@ -84,18 +78,15 @@ Future<void> showTargetRangeSheet({
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    const Text(
+                    Text(
                       'Limite superior',
-                      style: TextStyle(
-                        color: EspressoPalette.creamText,
-                        fontWeight: FontWeight.w600,
-                      ),
+                      style: tt.bodyLarge!.copyWith(fontWeight: FontWeight.w600),
                     ),
                     Text(
                       '$high mg/dL',
-                      style: const TextStyle(
-                        color: EspressoPalette.peachAccent,
-                        fontWeight: FontWeight.w700,
+                      style: tt.labelLarge!.copyWith(
+                        color: p.accent,
+                        fontFeatures: const [FontFeature.tabularFigures()],
                       ),
                     ),
                   ],
@@ -105,7 +96,7 @@ Future<void> showTargetRangeSheet({
                   min: 120,
                   max: 250,
                   divisions: 26,
-                  activeColor: EspressoPalette.peachAccent,
+                  activeColor: p.accent,
                   onChanged: (v) {
                     setModalState(() {
                       high = v.round();
@@ -125,16 +116,19 @@ Future<void> showTargetRangeSheet({
                           high = 180;
                         });
                       },
-                      child: const Text(
+                      child: Text(
                         'Repor 70–180',
-                        style: TextStyle(color: EspressoPalette.sandAccent),
+                        style: TextStyle(color: p.textSecondary),
                       ),
                     ),
                     const Spacer(),
                     FilledButton(
                       style: FilledButton.styleFrom(
-                        backgroundColor: EspressoPalette.peachAccent,
-                        foregroundColor: EspressoPalette.darkPillText,
+                        backgroundColor: p.accent,
+                        foregroundColor: p.onAccent,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(16),
+                        ),
                       ),
                       onPressed: () async {
                         await onSaved(
@@ -200,15 +194,19 @@ Future<void> showCareLinkSourceSheet({
   CareLinkTokenBundle? pendingParsed;
 
   if (!context.mounted) return;
+  final rootPalette = AppPalette.of(context);
 
   await showModalBottomSheet<void>(
     context: context,
     isScrollControlled: true,
-    backgroundColor: EspressoPalette.cardEspresso,
+    backgroundColor: rootPalette.cardPrimary,
     shape: const RoundedRectangleBorder(
       borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
     ),
     builder: (ctx) {
+      final p = AppPalette.of(ctx);
+      final tt = Theme.of(ctx).textTheme;
+
       return StatefulBuilder(
         builder: (ctx, setModalState) {
           void applyImportedText(String raw, {bool syncTextField = false}) {
@@ -270,39 +268,23 @@ Future<void> showCareLinkSourceSheet({
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Text(
-                    'Fonte CareLink & xDrip+',
-                    style: TextStyle(
-                      fontSize: 18,
-                      fontWeight: FontWeight.w700,
-                      color: EspressoPalette.creamText,
-                    ),
-                  ),
+                  Text('Fonte CareLink & xDrip+', style: tt.titleLarge),
                   const SizedBox(height: 6),
-                  const Text(
+                  Text(
                     'As credenciais OAuth2 ficam cifradas no Keystore Android e a sessão renova automaticamente enquanto autorizada.',
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: EspressoPalette.sandAccent,
-                    ),
+                    style: tt.bodySmall,
                   ),
                   const SizedBox(height: 12),
                   SwitchListTile(
                     contentPadding: EdgeInsets.zero,
-                    activeThumbColor: EspressoPalette.peachAccent,
-                    title: const Text(
+                    activeThumbColor: p.accent,
+                    title: Text(
                       'Usar xDrip+ local',
-                      style: TextStyle(
-                        color: EspressoPalette.creamText,
-                        fontWeight: FontWeight.w600,
-                      ),
+                      style: tt.bodyLarge!.copyWith(fontWeight: FontWeight.w600),
                     ),
-                    subtitle: const Text(
+                    subtitle: Text(
                       'Endpoint local http://127.0.0.1:17580/sgv.json',
-                      style: TextStyle(
-                        color: EspressoPalette.sandAccent,
-                        fontSize: 12,
-                      ),
+                      style: tt.bodySmall,
                     ),
                     value: useXdrip,
                     onChanged: (val) => setModalState(() {
@@ -314,7 +296,7 @@ Future<void> showCareLinkSourceSheet({
                   if (useXdrip)
                     TextField(
                       controller: xdripUrlCtrl,
-                      style: const TextStyle(color: EspressoPalette.creamText),
+                      style: TextStyle(color: p.textPrimary),
                       decoration: const InputDecoration(
                         labelText: 'URL local xDrip+',
                         border: OutlineInputBorder(),
@@ -325,8 +307,9 @@ Future<void> showCareLinkSourceSheet({
                       Container(
                         padding: const EdgeInsets.all(14),
                         decoration: BoxDecoration(
-                          color: EspressoPalette.cardBrown,
+                          color: p.cardHero,
                           borderRadius: BorderRadius.circular(20),
+                          border: Border.all(color: p.borderSubtle),
                         ),
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
@@ -343,8 +326,8 @@ Future<void> showCareLinkSourceSheet({
                                   color: existingBundle!.reauthRequired ||
                                           refreshDiag.readiness ==
                                               CareLinkRefreshReadiness.failed
-                                      ? const Color(0xFFFFB4AB)
-                                      : EspressoPalette.peachAccent,
+                                      ? p.hypoAlert
+                                      : p.accent,
                                 ),
                                 const SizedBox(width: 12),
                                 Expanded(
@@ -356,25 +339,22 @@ Future<void> showCareLinkSourceSheet({
                                         existingBundle!.reauthRequired
                                             ? 'Necessária nova autenticação'
                                             : 'Sessão guardada de forma segura',
-                                        style: const TextStyle(
-                                          color: EspressoPalette.creamText,
-                                          fontWeight: FontWeight.w700,
-                                          fontSize: 13,
+                                        style: tt.labelLarge!.copyWith(
+                                          fontSize: 13.5,
                                         ),
                                       ),
                                       const SizedBox(height: 2),
                                       Text(
                                         '${existingBundle!.username != null ? "Conta: ${existingBundle!.username} · " : ""}Renovação: ${refreshDiag.summaryPt}',
-                                        style: TextStyle(
+                                        style: tt.bodySmall!.copyWith(
                                           color: refreshDiag.readiness ==
                                                       CareLinkRefreshReadiness
                                                           .incomplete ||
                                                   refreshDiag.readiness ==
                                                       CareLinkRefreshReadiness
                                                           .failed
-                                              ? const Color(0xFFFFDAD6)
-                                              : EspressoPalette.sandAccent,
-                                          fontSize: 11.5,
+                                              ? p.hypoAlert
+                                              : p.textSecondary,
                                         ),
                                       ),
                                     ],
@@ -393,9 +373,9 @@ Future<void> showCareLinkSourceSheet({
                                     await onUpdated();
                                     if (ctx.mounted) Navigator.of(ctx).pop();
                                   },
-                                  icon: const Icon(
+                                  icon: Icon(
                                     Icons.logout_rounded,
-                                    color: Color(0xFFFFB4AB),
+                                    color: p.hypoAlert,
                                   ),
                                 ),
                               ],
@@ -405,40 +385,38 @@ Future<void> showCareLinkSourceSheet({
                               spacing: 6,
                               runSpacing: 6,
                               children: [
-                                for (final p in refreshDiag.presentFields)
+                                for (final field in refreshDiag.presentFields)
                                   Container(
                                     padding: const EdgeInsets.symmetric(
                                       horizontal: 8,
                                       vertical: 3,
                                     ),
                                     decoration: BoxDecoration(
-                                      color: EspressoPalette.cardEspresso,
+                                      color: p.cardPrimary,
                                       borderRadius: BorderRadius.circular(10),
                                     ),
                                     child: Text(
-                                      '$p ✓',
-                                      style: const TextStyle(
-                                        color: EspressoPalette.peachAccent,
-                                        fontSize: 10.5,
+                                      '$field ✓',
+                                      style: tt.labelSmall!.copyWith(
+                                        color: p.accent,
                                         fontWeight: FontWeight.w600,
                                       ),
                                     ),
                                   ),
-                                for (final m in refreshDiag.missingFields)
+                                for (final missing in refreshDiag.missingFields)
                                   Container(
                                     padding: const EdgeInsets.symmetric(
                                       horizontal: 8,
                                       vertical: 3,
                                     ),
                                     decoration: BoxDecoration(
-                                      color: const Color(0xFF3E1E19),
+                                      color: p.hypoSurface,
                                       borderRadius: BorderRadius.circular(10),
                                     ),
                                     child: Text(
-                                      '$m ✗',
-                                      style: const TextStyle(
-                                        color: Color(0xFFFFB4AB),
-                                        fontSize: 10.5,
+                                      '$missing ✗',
+                                      style: tt.labelSmall!.copyWith(
+                                        color: p.hypoAlert,
                                         fontWeight: FontWeight.w600,
                                       ),
                                     ),
@@ -451,19 +429,15 @@ Future<void> showCareLinkSourceSheet({
                                       refreshDiag.isVerified
                                   ? '${refreshDiag.detailPt} (${_formatClockDatePt(refreshDiag.lastVerifiedAt!)})'
                                   : refreshDiag.detailPt,
-                              style: const TextStyle(
-                                color: EspressoPalette.creamText,
-                                fontSize: 11,
+                              style: tt.labelSmall!.copyWith(
+                                color: p.textPrimary,
                               ),
                             ),
                             if (refreshDiag.preservedActiveSession) ...[
                               const SizedBox(height: 4),
-                              const Text(
+                              Text(
                                 'A sessão atual continua funcional até o access_token expirar.',
-                                style: TextStyle(
-                                  color: EspressoPalette.sandAccent,
-                                  fontSize: 10.5,
-                                ),
+                                style: tt.labelSmall,
                               ),
                             ],
                             const SizedBox(height: 10),
@@ -471,10 +445,8 @@ Future<void> showCareLinkSourceSheet({
                               width: double.infinity,
                               child: OutlinedButton.icon(
                                 style: OutlinedButton.styleFrom(
-                                  foregroundColor: EspressoPalette.peachAccent,
-                                  side: const BorderSide(
-                                    color: EspressoPalette.sandAccent,
-                                  ),
+                                  foregroundColor: p.accent,
+                                  side: BorderSide(color: p.borderSubtle),
                                   shape: RoundedRectangleBorder(
                                     borderRadius: BorderRadius.circular(16),
                                   ),
@@ -483,12 +455,12 @@ Future<void> showCareLinkSourceSheet({
                                     ? null
                                     : handleTestRefresh,
                                 icon: isTestingRefresh
-                                    ? const SizedBox(
+                                    ? SizedBox(
                                         width: 14,
                                         height: 14,
                                         child: CircularProgressIndicator(
                                           strokeWidth: 2,
-                                          color: EspressoPalette.peachAccent,
+                                          color: p.accent,
                                         ),
                                       )
                                     : const Icon(
@@ -514,8 +486,9 @@ Future<void> showCareLinkSourceSheet({
                     Container(
                       padding: const EdgeInsets.all(14),
                       decoration: BoxDecoration(
-                        color: EspressoPalette.cardBrown.withValues(alpha: 0.72),
+                        color: p.cardHero.withValues(alpha: 0.7),
                         borderRadius: BorderRadius.circular(20),
+                        border: Border.all(color: p.borderSubtle),
                       ),
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
@@ -524,18 +497,13 @@ Future<void> showCareLinkSourceSheet({
                             existingBundle == null
                                 ? 'Importar logindata.json'
                                 : 'Substituir / Renovar manualmente (logindata.json)',
-                            style: const TextStyle(
-                              color: EspressoPalette.peachAccent,
-                              fontWeight: FontWeight.w700,
-                              fontSize: 13,
-                            ),
+                            style: tt.labelLarge!.copyWith(color: p.accent),
                           ),
                           const SizedBox(height: 4),
-                          const Text(
+                          Text(
                             'Autenticação inicial gerada por carelink_carepartner_api_login.py. Os tokens são armazenados apenas no armazenamento encriptado Android.',
-                            style: TextStyle(
-                              color: EspressoPalette.creamText,
-                              fontSize: 11.5,
+                            style: tt.bodySmall!.copyWith(
+                              color: p.textPrimary,
                             ),
                           ),
                           const SizedBox(height: 10),
@@ -544,10 +512,8 @@ Future<void> showCareLinkSourceSheet({
                               Expanded(
                                 child: FilledButton.tonalIcon(
                                   style: FilledButton.styleFrom(
-                                    backgroundColor:
-                                        EspressoPalette.lightCreamPill,
-                                    foregroundColor:
-                                        EspressoPalette.darkPillText,
+                                    backgroundColor: p.pillSurface,
+                                    foregroundColor: p.onPillSurface,
                                   ),
                                   onPressed: () async {
                                     final clip =
@@ -571,10 +537,8 @@ Future<void> showCareLinkSourceSheet({
                               Expanded(
                                 child: FilledButton.tonalIcon(
                                   style: FilledButton.styleFrom(
-                                    backgroundColor:
-                                        EspressoPalette.peachAccent,
-                                    foregroundColor:
-                                        EspressoPalette.darkPillText,
+                                    backgroundColor: p.accent,
+                                    foregroundColor: p.onAccent,
                                   ),
                                   onPressed: () async {
                                     var content = await notificationService
@@ -611,13 +575,11 @@ Future<void> showCareLinkSourceSheet({
                         val,
                         syncTextField: true,
                       ),
-                      style: const TextStyle(
-                        color: EspressoPalette.creamText,
-                        fontSize: 13,
-                      ),
+                      style: TextStyle(color: p.textPrimary, fontSize: 13),
                       decoration: const InputDecoration(
                         labelText: 'Colar logindata.json manualmente (oculto)',
-                        hintText: 'Opcional se usares Ficheiro ou Colar JSON acima',
+                        hintText:
+                            'Opcional se usares Ficheiro ou Colar JSON acima',
                         border: OutlineInputBorder(),
                       ),
                     ),
@@ -625,18 +587,17 @@ Future<void> showCareLinkSourceSheet({
                       const SizedBox(height: 6),
                       Text(
                         'Pronto para guardar • Utilizador: ${pendingParsed!.username ?? "--"} • Renovação: ${pendingDiag.summaryPt}',
-                        style: TextStyle(
-                          fontSize: 11.5,
+                        style: tt.bodySmall!.copyWith(
                           color: pendingDiag.missingFields.isEmpty
-                              ? EspressoPalette.peachAccent
-                              : const Color(0xFFFFDAD6),
+                              ? p.accent
+                              : p.hypoAlert,
                         ),
                       ),
                     ],
                     const SizedBox(height: 12),
                     TextField(
                       controller: usernameCtrl,
-                      style: const TextStyle(color: EspressoPalette.creamText),
+                      style: TextStyle(color: p.textPrimary),
                       decoration: const InputDecoration(
                         labelText: 'Utilizador CareLink EU',
                         border: OutlineInputBorder(),
@@ -645,7 +606,7 @@ Future<void> showCareLinkSourceSheet({
                     const SizedBox(height: 12),
                     TextField(
                       controller: patientIdCtrl,
-                      style: const TextStyle(color: EspressoPalette.creamText),
+                      style: TextStyle(color: p.textPrimary),
                       decoration: const InputDecoration(
                         labelText: 'ID do paciente (opcional para CarePartner)',
                         border: OutlineInputBorder(),
@@ -657,15 +618,12 @@ Future<void> showCareLinkSourceSheet({
                     Container(
                       padding: const EdgeInsets.all(12),
                       decoration: BoxDecoration(
-                        color: const Color(0xFF3E1E19),
+                        color: p.hypoSurface,
                         borderRadius: BorderRadius.circular(16),
                       ),
                       child: Text(
                         modalError!,
-                        style: const TextStyle(
-                          color: Color(0xFFFFDAD6),
-                          fontSize: 12,
-                        ),
+                        style: tt.bodySmall!.copyWith(color: p.hypoText),
                       ),
                     ),
                   ],
@@ -674,8 +632,8 @@ Future<void> showCareLinkSourceSheet({
                     width: double.infinity,
                     child: FilledButton(
                       style: FilledButton.styleFrom(
-                        backgroundColor: EspressoPalette.peachAccent,
-                        foregroundColor: EspressoPalette.darkPillText,
+                        backgroundColor: p.accent,
+                        foregroundColor: p.onAccent,
                         padding: const EdgeInsets.symmetric(vertical: 14),
                         shape: RoundedRectangleBorder(
                           borderRadius: BorderRadius.circular(20),
@@ -707,9 +665,8 @@ Future<void> showCareLinkSourceSheet({
                                   patientIdCtrl.text.trim(),
                                 );
 
-                                final newRaw = (pendingRawImport ??
-                                        importCtrl.text)
-                                    .trim();
+                                final newRaw =
+                                    (pendingRawImport ?? importCtrl.text).trim();
                                 if (!useXdrip && newRaw.isNotEmpty) {
                                   await careLinkService.saveRawLoginData(
                                     newRaw,
@@ -717,9 +674,9 @@ Future<void> showCareLinkSourceSheet({
                                   );
                                 }
 
-                                final hasSession =
-                                    await careLinkService.loadStoredTokenBundle() !=
-                                        null;
+                                final hasSession = await careLinkService
+                                        .loadStoredTokenBundle() !=
+                                    null;
                                 if (useXdrip || hasSession) {
                                   await careLinkService.fetchLatestTelemetry(
                                     throwOnError: true,
@@ -740,7 +697,7 @@ Future<void> showCareLinkSourceSheet({
                         isTesting
                             ? 'A validar ligação...'
                             : 'Guardar e testar ligação',
-                        style: const TextStyle(fontWeight: FontWeight.w700),
+                        style: const TextStyle(fontWeight: FontWeight.w600),
                       ),
                     ),
                   ),
@@ -749,6 +706,100 @@ Future<void> showCareLinkSourceSheet({
             ),
           );
         },
+      );
+    },
+  );
+}
+
+Future<void> showGeminiApiKeySheet({
+  required BuildContext context,
+  required GeminiAssistantService assistantService,
+  required Future<void> Function() onUpdated,
+}) async {
+  final hasKey = await assistantService.hasApiKey();
+  final keyCtrl = TextEditingController();
+  if (!context.mounted) return;
+  final rootPalette = AppPalette.of(context);
+
+  await showModalBottomSheet<void>(
+    context: context,
+    isScrollControlled: true,
+    backgroundColor: rootPalette.cardPrimary,
+    shape: const RoundedRectangleBorder(
+      borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+    ),
+    builder: (ctx) {
+      final p = AppPalette.of(ctx);
+      final tt = Theme.of(ctx).textTheme;
+
+      return Padding(
+        padding: EdgeInsets.only(
+          left: 20,
+          right: 20,
+          top: 22,
+          bottom: MediaQuery.of(ctx).viewInsets.bottom + 24,
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('Chave API Google Gemini', style: tt.titleLarge),
+            const SizedBox(height: 6),
+            Text(
+              hasKey
+                  ? 'Uma chave API está guardada de forma cifrada no Keystore Android. Podes substituí-la ou removê-la abaixo.'
+                  : 'Insere a tua chave API Google Gemini para ativar respostas conversacionais contextuais (armazenada apenas de forma cifrada no dispositivo).',
+              style: tt.bodySmall,
+            ),
+            const SizedBox(height: 14),
+            TextField(
+              controller: keyCtrl,
+              obscureText: true,
+              style: TextStyle(color: p.textPrimary, fontSize: 13.5),
+              decoration: const InputDecoration(
+                labelText: 'Nova chave API Google Gemini',
+                hintText: 'AIza... ou AQ....',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 16),
+            Row(
+              children: [
+                if (hasKey)
+                  TextButton(
+                    onPressed: () async {
+                      await assistantService.clearApiKey();
+                      await onUpdated();
+                      if (ctx.mounted) Navigator.of(ctx).pop();
+                    },
+                    child: Text(
+                      'Remover chave',
+                      style: TextStyle(color: p.hypoAlert),
+                    ),
+                  ),
+                const Spacer(),
+                FilledButton(
+                  style: FilledButton.styleFrom(
+                    backgroundColor: p.accent,
+                    foregroundColor: p.onAccent,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(16),
+                    ),
+                  ),
+                  onPressed: () async {
+                    final raw = keyCtrl.text.trim();
+                    if (raw.isNotEmpty) {
+                      await assistantService.saveApiKey(raw);
+                      await onUpdated();
+                    }
+                    if (ctx.mounted) Navigator.of(ctx).pop();
+                  },
+                  child: const Text('Guardar chave'),
+                ),
+              ],
+            ),
+          ],
+        ),
       );
     },
   );

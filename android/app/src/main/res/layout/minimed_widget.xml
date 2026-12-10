@@ -5,9 +5,9 @@
     android:layout_height="match_parent"
     android:background="@drawable/widget_bg_surface"
     android:orientation="vertical"
-    android:padding="16dp">
+    android:padding="18dp">
 
-    <!-- Header: Source & Honest Reading Age -->
+    <!-- Header: Clean Title & Reading Age -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
@@ -21,10 +21,11 @@
             android:layout_weight="1"
             android:ellipsize="end"
             android:fontFamily="sans-serif-medium"
+            android:letterSpacing="0.01"
             android:maxLines="1"
             android:text="MiniMed 780G"
-            android:textColor="#FFD5B195"
-            android:textSize="12.5sp" />
+            android:textColor="#FFCBB19D"
+            android:textSize="12sp" />
 
         <TextView
             android:id="@+id/widget_updated"
@@ -33,15 +34,15 @@
             android:fontFamily="sans-serif-medium"
             android:maxLines="1"
             android:text="--"
-            android:textColor="#FFD5B195"
-            android:textSize="12sp" />
+            android:textColor="#FFCBB19D"
+            android:textSize="11.5sp" />
     </LinearLayout>
 
-    <!-- Primary Row: Hero Glucose + Trend Arrow -->
+    <!-- Primary Focal Metric: Current Glucose + Trend Arrow -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="4dp"
+        android:layout_marginTop="6dp"
         android:gravity="center_vertical"
         android:orientation="horizontal">
 
@@ -52,11 +53,11 @@
             android:ellipsize="end"
             android:fontFamily="sans-serif-medium"
             android:includeFontPadding="false"
+            android:letterSpacing="-0.02"
             android:maxLines="1"
             android:text="-- mg/dL"
-            android:textColor="#FFFFFFFF"
-            android:textSize="34sp"
-            android:textStyle="bold" />
+            android:textColor="#FFF6EFEA"
+            android:textSize="32sp" />
 
         <TextView
             android:id="@+id/widget_sg_trend"
@@ -66,37 +67,37 @@
             android:includeFontPadding="false"
             android:text="→"
             android:textColor="#FFFFCCA7"
-            android:textSize="26sp"
+            android:textSize="24sp"
             android:textStyle="bold" />
     </LinearLayout>
 
-    <!-- Clear Portuguese Glucose Trend Label -->
+    <!-- Calm Trend Status -->
     <TextView
         android:id="@+id/widget_trend_label"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="2dp"
+        android:layout_marginTop="3dp"
         android:ellipsize="end"
-        android:fontFamily="sans-serif-medium"
+        android:fontFamily="sans-serif"
         android:maxLines="1"
         android:text="Sem leitura recente"
-        android:textColor="#FFF7EFEA"
-        android:textSize="14sp" />
+        android:textColor="#FFF6EFEA"
+        android:textSize="13.5sp" />
 
-    <!-- 30-Minute Prediction Summary -->
+    <!-- 30-Minute Prediction or Priority Alert -->
     <TextView
         android:id="@+id/widget_prediction_line"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="6dp"
         android:ellipsize="end"
-        android:fontFamily="sans-serif"
+        android:fontFamily="sans-serif-medium"
         android:maxLines="1"
-        android:text="Previsão 30 min: indisponível"
+        android:text="Previsão indisponível"
         android:textColor="#FFFFCCA7"
-        android:textSize="12.5sp" />
+        android:textSize="12sp" />
 
-    <!-- Flexible Spacer -->
+    <!-- Bottom Adaptive Action / Summary Row -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="0dp"
@@ -104,11 +105,10 @@
         android:gravity="bottom"
         android:orientation="vertical">
 
-        <!-- Bottom Summary Bar: 24h Time in Range + Active Insulin -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
+            android:layout_marginTop="10dp"
             android:gravity="center_vertical"
             android:orientation="horizontal">
 
@@ -123,11 +123,10 @@
                 android:gravity="center"
                 android:maxLines="1"
                 android:paddingHorizontal="10dp"
-                android:paddingVertical="6dp"
+                android:paddingVertical="7dp"
                 android:text="No alvo: --% · 24h"
                 android:textColor="#FF231914"
-                android:textSize="12sp"
-                android:textStyle="bold" />
+                android:textSize="11.5sp" />
 
             <TextView
                 android:id="@+id/widget_iob_pill"
@@ -140,12 +139,11 @@
                 android:gravity="center"
                 android:maxLines="1"
                 android:minWidth="68dp"
-                android:paddingHorizontal="10dp"
-                android:paddingVertical="6dp"
+                android:paddingHorizontal="11dp"
+                android:paddingVertical="7dp"
                 android:text="-- U"
-                android:textColor="#FF231914"
-                android:textSize="12sp"
-                android:textStyle="bold" />
+                android:textColor="#FFFFCCA7"
+                android:textSize="11.5sp" />
         </LinearLayout>
     </LinearLayout>
 

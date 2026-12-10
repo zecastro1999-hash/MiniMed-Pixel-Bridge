@@ -1660,23 +1660,223 @@ class CareLinkService {
     }
   }
 
-  /// Parses the CareLink v6/v11/v13 display/message JSON structure.
+  static double? _asDouble(Object? value) {
+    if (value == null) return null;
+    if (value is num) return value.toDouble();
+    final str = value.toString().trim().replaceAll(',', '.');
+    if (str.isEmpty) return null;
+    return double.tryParse(str);
+  }
+
+  static int? _asInt(Object? value) {
+    if (value == null) return null;
+    if (value is num) return value.toInt();
+    final d = _asDouble(value);
+    return d?.round();
+  }
+
+  static DateTime? _parseCareLinkTimestamp(
+    Map<String, dynamic> map, {
+    DateTime? anchorTime,
+  }) {
+    for (final key in const [
+      'timestamp',
+      'dateTime',
+      'datetime',
+      'displayTime',
+      'time',
+    ]) {
+      final raw = map[key];
+      if (raw == null) continue;
+      if (raw is num) {
+        final v = raw.toInt();
+        if (v > 1000000000000) {
+          return DateTime.fromMillisecondsSinceEpoch(v, isUtc: true);
+        }
+        if (v > 1000000000) {
+          return DateTime.fromMillisecondsSinceEpoch(v * 1000, isUtc: true);
+        }
+      } else {
+        final str = raw.toString().trim();
+        if (str.isEmpty) continue;
+        final parsed = DateTime.tryParse(str);
+        if (parsed != null) return parsed;
+        final asInt = int.tryParse(str);
+        if (asInt != null && asInt > 1000000000000) {
+          return DateTime.fromMillisecondsSinceEpoch(asInt, isUtc: true);
+        }
+      }
+    }
+    final relOffset = _asInt(map['relativeOffset']);
+    if (relOffset != null && anchorTime != null && relOffset >= 0) {
+      // CareLink v6/v11 uses minutes relative to the 24h window start;
+      // CareLink v13 markers may use seconds or milliseconds.
+      final windowStart = anchorTime.subtract(const Duration(hours: 24));
+      if (relOffset <= 2000) {
+        return windowStart.add(Duration(minutes: relOffset));
+      } else if (relOffset <= 172800) {
+        return windowStart.add(Duration(seconds: relOffset));
+      } else {
+        return windowStart.add(Duration(milliseconds: relOffset));
+      }
+    }
+    return null;
+  }
+
+  /// Flattens CareLink v6/v11/v13 marker structures where payloads may sit
+  /// either at top-level or nested inside `data` / `dataValues` / `data.dataValues`.
+  static Map<String, dynamic> _flattenCareLinkMarker(
+    Map<String, dynamic> marker,
+  ) {
+    final flat = <String, dynamic>{};
+    if (marker['data'] is Map) {
+      final dataMap = Map<String, dynamic>.from(marker['data'] as Map);
+      flat.addAll(dataMap);
+      if (dataMap['dataValues'] is Map) {
+        flat.addAll(Map<String, dynamic>.from(dataMap['dataValues'] as Map));
+      }
+    }
+    if (marker['dataValues'] is Map) {
+      flat.addAll(Map<String, dynamic>.from(marker['dataValues'] as Map));
+    }
+    flat.addAll(marker);
+    return flat;
+  }
+
+  /// Parses the CareLink v6/v11/v13 display/message JSON structure, including
+  /// boluses, meals/carbs, manual fingerstick BG readings, sensor warnings, and
+  /// strict filtering of sensor-error SG points.
   PumpTelemetry parseCareLinkMessageJson(Map<String, dynamic> rootJson) {
     final now = _nowProvider();
     final Map<String, dynamic> data = rootJson['patientData'] is Map
         ? Map<String, dynamic>.from(rootJson['patientData'] as Map)
         : rootJson;
 
+    final DateTime? anchorTime = _parseCareLinkTimestamp({
+      'timestamp': data['lastMedicalDeviceDataUpdateServerTime'] ??
+          data['medicalDeviceTimeAsString'] ??
+          data['sMedicalDeviceTime'],
+    });
+
     final Map<String, dynamic> lastSgMap = data['lastSG'] is Map
         ? Map<String, dynamic>.from(data['lastSG'] as Map)
         : <String, dynamic>{};
 
-    final int? rawSg = (lastSgMap['sg'] as num?)?.toInt();
-    final int? sgValue =
-        (rawSg != null && rawSg >= 20 && rawSg <= 600) ? rawSg : null;
-    final DateTime? sgDateTime = lastSgMap['datetime'] != null
-        ? DateTime.tryParse(lastSgMap['datetime'].toString())
+    final String? rootSensorState =
+        data['sensorState']?.toString().trim().isNotEmpty == true
+            ? data['sensorState'].toString().trim()
+            : data['sensorStatus']?.toString().trim();
+    final String? lastSgSensorState =
+        lastSgMap['sensorState']?.toString().trim().isNotEmpty == true
+            ? lastSgMap['sensorState'].toString().trim()
+            : rootSensorState;
+    final String? systemStatusMessage =
+        data['systemStatusMessage']?.toString().trim().isNotEmpty == true
+            ? data['systemStatusMessage'].toString().trim()
+            : null;
+
+    // Collect sensor alerts & active pump notifications
+    final List<SensorAlert> sensorAlerts = [];
+    void addAlert(SensorAlert? alert) {
+      if (alert == null) return;
+      if (sensorAlerts.any((a) => a.code == alert.code)) return;
+      sensorAlerts.add(alert);
+    }
+
+    final DateTime? lastSgTime =
+        _parseCareLinkTimestamp(lastSgMap, anchorTime: anchorTime);
+
+    addAlert(SensorAlert.fromCareLinkCode(
+      lastSgSensorState,
+      timestamp: lastSgTime ?? anchorTime ?? now,
+    ));
+    addAlert(SensorAlert.fromCareLinkCode(
+      rootSensorState,
+      timestamp: anchorTime ?? now,
+    ));
+    addAlert(SensorAlert.fromCareLinkCode(
+      systemStatusMessage,
+      timestamp: anchorTime ?? now,
+    ));
+
+    if (data['lastAlarm'] is Map) {
+      final alarm = Map<String, dynamic>.from(data['lastAlarm'] as Map);
+      final alarmActive = alarm['active'] != false;
+      if (alarmActive) {
+        final alarmTime =
+            _parseCareLinkTimestamp(alarm, anchorTime: anchorTime);
+        final isRecentAlarm = alarmTime == null ||
+            now.difference(alarmTime).abs() <= const Duration(hours: 6);
+        if (isRecentAlarm) {
+          final alarmCode = (alarm['code'] ??
+                  alarm['type'] ??
+                  alarm['messageId'] ??
+                  alarm['faultId'] ??
+                  alarm['referenceGUID'])
+              ?.toString();
+          addAlert(SensorAlert.fromCareLinkCode(
+            alarmCode,
+            timestamp: alarmTime ?? now,
+          ));
+        }
+      }
+    }
+
+    if (data['notificationHistory'] is Map) {
+      final notifHist =
+          Map<String, dynamic>.from(data['notificationHistory'] as Map);
+      final activeList = notifHist['activeNotifications'];
+      if (activeList is List) {
+        for (final item in activeList) {
+          if (item is! Map) continue;
+          final n = Map<String, dynamic>.from(item);
+          final nTime = _parseCareLinkTimestamp(n, anchorTime: anchorTime);
+          final msgId = (n['messageId'] ?? n['type'] ?? n['faultId'])?.toString();
+          addAlert(
+            SensorAlert.fromCareLinkCode(msgId, timestamp: nTime ?? now) ??
+                SensorAlert.fromNativeText(
+                  n['message']?.toString() ?? n['text']?.toString(),
+                  timestamp: nTime ?? now,
+                ),
+          );
+        }
+      }
+    }
+
+    final rawActiveAlerts = data['activeAlerts'] ?? data['alarms'];
+    if (rawActiveAlerts is List) {
+      for (final item in rawActiveAlerts) {
+        if (item is Map) {
+          final m = Map<String, dynamic>.from(item);
+          final aTime = _parseCareLinkTimestamp(m, anchorTime: anchorTime);
+          final code = (m['messageId'] ?? m['code'] ?? m['type'])?.toString();
+          addAlert(
+            SensorAlert.fromCareLinkCode(code, timestamp: aTime ?? now) ??
+                SensorAlert.fromNativeText(
+                  m['message']?.toString(),
+                  timestamp: aTime ?? now,
+                ),
+          );
+        } else if (item is String) {
+          addAlert(
+            SensorAlert.fromCareLinkCode(item, timestamp: now) ??
+                SensorAlert.fromNativeText(item, timestamp: now),
+          );
+        }
+      }
+    }
+
+    final bool lastSgHasFault =
+        SensorAlert.isErrorSensorState(lastSgSensorState) ||
+            SensorAlert.isErrorSensorState(rootSensorState);
+    final int? rawSg = _asInt(lastSgMap['sg']);
+    final int? sgValue = (!lastSgHasFault &&
+            rawSg != null &&
+            rawSg >= 20 &&
+            rawSg <= 600)
+        ? rawSg
         : null;
+    final DateTime? sgDateTime = sgValue != null ? lastSgTime : null;
 
     String lastSgTrend = 'NONE';
     if (data['lastSGTrend'] is String) {
@@ -1689,34 +1889,62 @@ class CareLinkService {
     final Map<String, dynamic> activeInsulinMap = data['activeInsulin'] is Map
         ? Map<String, dynamic>.from(data['activeInsulin'] as Map)
         : <String, dynamic>{};
-    final double? activeInsulin =
-        (activeInsulinMap['amount'] as num?)?.toDouble();
+    final double? activeInsulin = _asDouble(activeInsulinMap['amount']);
 
     final List<MealMarker> mealMarkers = [];
     final List<BolusMarker> bolusMarkers = [];
+    final List<BgReadingMarker> bgMarkers = [];
     final List<AutoBasalMarker> autoBasalMarkers = [];
 
-    final rawMarkers = data['markers'];
+    final rawMarkers =
+        data['markers'] ?? data['recentMarkers'] ?? rootJson['markers'];
+    final Set<String> seenMarkerTypes = <String>{};
     if (rawMarkers is List) {
       for (final item in rawMarkers) {
         if (item is! Map) continue;
-        final marker = Map<String, dynamic>.from(item);
-        final type = (marker['type'] ?? '').toString().toUpperCase();
-        final rawTime =
-            (marker['timestamp'] ?? marker['dateTime'] ?? marker['datetime'])
-                ?.toString();
-        final parsedTime = DateTime.tryParse(rawTime ?? '');
+        final rawMarker = Map<String, dynamic>.from(item);
+        final marker = _flattenCareLinkMarker(rawMarker);
+        final rawType = (marker['type'] ??
+                marker['subType'] ??
+                marker['kind'] ??
+                marker['eventType'] ??
+                '')
+            .toString()
+            .trim()
+            .toUpperCase();
+        // Strip optional namespace prefixes like "EXTRACTOR/MEAL"
+        final type =
+            rawType.contains('/') ? rawType.split('/').last.trim() : rawType;
+        if (type.isNotEmpty) seenMarkerTypes.add(type);
+
+        final parsedTime =
+            _parseCareLinkTimestamp(marker, anchorTime: anchorTime);
         if (parsedTime == null) continue;
 
         final markerId = (marker['index'] ?? marker['id'])?.toString();
 
-        if (type == 'MEAL') {
-          final carbs = (marker['amount'] ??
-                  marker['carbohydrates'] ??
-                  marker['value'] ??
-                  0) as num;
+        if (type == 'MEAL' ||
+            type == 'CARB' ||
+            type == 'CARBS' ||
+            type == 'CARBOHYDRATE' ||
+            type == 'CARBOHYDRATES' ||
+            type == 'FOOD' ||
+            type.contains('MEAL') ||
+            type.contains('CARB')) {
+          final carbs = _asDouble(
+                marker['amount'] ??
+                    marker['carbInput'] ??
+                    marker['bwzCarbInput'] ??
+                    marker['carbsInputGrams'] ??
+                    marker['carbohydrates'] ??
+                    marker['carbs'] ??
+                    marker['mealAmount'] ??
+                    marker['foodAmount'] ??
+                    marker['value'],
+              ) ??
+              0.0;
           final meal = MealMarker(
-            carbsGrams: carbs.toDouble(),
+            carbsGrams: carbs,
             timestamp: parsedTime,
             origin: TelemetryOrigin.carelink,
             sourceId: markerId,
@@ -1724,40 +1952,159 @@ class CareLinkService {
           if (meal.isValidAt(now)) {
             mealMarkers.add(meal);
           }
-        } else if (type == 'INSULIN') {
+        }
+
+        if (type == 'INSULIN' ||
+            type == 'BOLUS' ||
+            type == 'MEAL_BOLUS' ||
+            type == 'CORRECTION_BOLUS' ||
+            type == 'DUAL_BOLUS' ||
+            type == 'SQUARE_BOLUS' ||
+            type == 'NORMAL_BOLUS' ||
+            type == 'AUTOCORRECTION' ||
+            type == 'AUTO_CORRECTION' ||
+            type == 'BOLUS_WIZARD' ||
+            type == 'BWZ' ||
+            (type.contains('BOLUS') && !type.contains('AUTO_BASAL'))) {
           final double deliveredExtended =
-              (marker['deliveredExtendedAmount'] as num?)?.toDouble() ?? 0.0;
+              _asDouble(marker['deliveredExtendedAmount']) ?? 0.0;
           final double deliveredFast =
-              (marker['deliveredFastAmount'] as num?)?.toDouble() ?? 0.0;
+              _asDouble(marker['deliveredFastAmount']) ?? 0.0;
           final double summedDelivered = deliveredExtended + deliveredFast;
+          final double programmedSum =
+              (_asDouble(marker['programmedFastAmount']) ?? 0.0) +
+                  (_asDouble(marker['programmedExtendedAmount']) ?? 0.0);
+          final double fallbackAmount = _asDouble(
+                marker['deliveredAmount'] ??
+                    marker['bolusAmount'] ??
+                    marker['insulinAmount'] ??
+                    marker['amount'] ??
+                    marker['value'],
+              ) ??
+              0.0;
           final double insulinAmount = summedDelivered > 0
               ? summedDelivered
-              : ((marker['programmedFastAmount'] ?? marker['amount'] ?? 0)
-                      as num)
-                  .toDouble();
-          final activationType =
-              (marker['activationType'] ?? marker['subType'] ?? 'BOLUS')
-                  .toString();
-          if (insulinAmount > 0 && insulinAmount <= 50.0) {
-            bolusMarkers.add(
-              BolusMarker(
-                insulinUnits: insulinAmount,
-                timestamp: parsedTime,
-                bolusType: activationType,
-              ),
+              : (fallbackAmount > 0 ? fallbackAmount : programmedSum);
+          final activationType = (marker['activationType'] ??
+                  marker['bolusType'] ??
+                  marker['subType'] ??
+                  type)
+              .toString();
+          final bolus = BolusMarker(
+            insulinUnits: insulinAmount,
+            timestamp: parsedTime,
+            bolusType: activationType,
+            origin: TelemetryOrigin.carelink,
+            sourceId: markerId,
+          );
+          if (bolus.isValidAt(now)) {
+            bolusMarkers.add(bolus);
+          }
+
+          // Some CareLink bolus/wizard records also embed carbInput inline.
+          final embeddedCarbs = _asDouble(
+                marker['carbInput'] ??
+                    marker['bwzCarbInput'] ??
+                    marker['carbsInputGrams'] ??
+                    marker['carbohydrates'] ??
+                    marker['carbs'] ??
+                    marker['mealAmount'],
+              ) ??
+              0.0;
+          if (embeddedCarbs > 0) {
+            final embeddedMeal = MealMarker(
+              carbsGrams: embeddedCarbs,
+              timestamp: parsedTime,
+              origin: TelemetryOrigin.carelink,
+              sourceId: markerId != null ? '${markerId}_carbs' : null,
             );
+            if (embeddedMeal.isValidAt(now) &&
+                !mealMarkers.any((m) =>
+                    (m.carbsGrams - embeddedCarbs).abs() < 0.5 &&
+                    m.timestamp.difference(parsedTime).inMinutes.abs() <= 2)) {
+              mealMarkers.add(embeddedMeal);
+            }
+          }
+        } else if (type == 'BG_READING' ||
+            type == 'CALIBRATION' ||
+            type == 'BG' ||
+            type == 'FINGERSTICK' ||
+            type == 'METER_BG' ||
+            type == 'BLOOD_GLUCOSE' ||
+            type == 'MANUAL_BG' ||
+            type == 'SMBG' ||
+            type.contains('BG_READING') ||
+            type.contains('CALIBRAT')) {
+          final rawVal = _asDouble(
+            marker['value'] ??
+                marker['bg'] ??
+                marker['bgValue'] ??
+                marker['bgInput'] ??
+                marker['amount'] ??
+                marker['sg'],
+          );
+          if (rawVal != null && rawVal > 0) {
+            final unitStr =
+                (marker['unit'] ?? marker['bgUnits'] ?? '').toString().toLowerCase();
+            final int mgDl =
+                (unitStr.contains('mmol') || (rawVal > 0 && rawVal < 25))
+                    ? (rawVal * 18.0182).round()
+                    : rawVal.round();
+            final bgMarker = BgReadingMarker(
+              bgValue: mgDl,
+              timestamp: parsedTime,
+              isCalibration: type.contains('CALIBRAT') ||
+                  marker['calibrationSuccess'] != null,
+              origin: TelemetryOrigin.carelink,
+              sourceId: markerId,
+            );
+            if (bgMarker.isValidAt(now)) {
+              bgMarkers.add(bgMarker);
+            }
           }
         } else if (type == 'AUTO_BASAL_DELIVERY') {
-          final double bolusAmount =
-              (marker['bolusAmount'] as num?)?.toDouble() ?? 0.0;
-          if (bolusAmount > 0) {
-            autoBasalMarkers.add(
-              AutoBasalMarker(
-                bolusAmount: bolusAmount,
-                timestamp: parsedTime,
-              ),
-            );
+          final double bolusAmount = _asDouble(
+                marker['bolusAmount'] ??
+                    marker['deliveredAmount'] ??
+                    marker['amount'],
+              ) ??
+              0.0;
+          final ab = AutoBasalMarker(
+            bolusAmount: bolusAmount,
+            timestamp: parsedTime,
+          );
+          if (ab.isValidAt(now)) {
+            autoBasalMarkers.add(ab);
           }
+        }
+      }
+    }
+
+    debugPrint(
+      'CareLink parse: sgs=${data['sgs'] is List ? (data['sgs'] as List).length : 0} '
+      'rawMarkers=${rawMarkers is List ? rawMarkers.length : 0} '
+      'meals=${mealMarkers.length} boluses=${bolusMarkers.length} '
+      'bgs=${bgMarkers.length} autoBasals=${autoBasalMarkers.length} '
+      'types=${seenMarkerTypes.take(6).join(",")}',
+    );
+
+    // Fallback check for standalone lastBG / lastBolus fields in CareLink JSON
+    if (data['lastBG'] is Map) {
+      final lastBgMap = Map<String, dynamic>.from(data['lastBG'] as Map);
+      final rawVal = _asDouble(lastBgMap['value'] ?? lastBgMap['bg']);
+      final dt = _parseCareLinkTimestamp(lastBgMap, anchorTime: anchorTime);
+      if (rawVal != null && rawVal > 0 && dt != null) {
+        final mgDl = rawVal < 25 ? (rawVal * 18.0182).round() : rawVal.round();
+        final bg = BgReadingMarker(
+          bgValue: mgDl,
+          timestamp: dt,
+          origin: TelemetryOrigin.carelink,
+        );
+        if (bg.isValidAt(now) &&
+            !bgMarkers.any((b) =>
+                (b.bgValue - mgDl).abs() <= 1 &&
+                b.timestamp.difference(dt).inMinutes.abs() <= 2)) {
+          bgMarkers.add(bg);
         }
       }
     }
@@ -1767,24 +2114,51 @@ class CareLinkService {
             ? Map<String, dynamic>.from(data['medicalDeviceInformation'] as Map)
             : <String, dynamic>{};
 
-    final double? reservoirUnits = (deviceInfo['reservoirRemainingUnits'] ??
-            deviceInfo['reservoirAmount'] ??
-            data['reservoirRemainingUnits'] ??
-            data['reservoirAmount'] as num?)
-        ?.toDouble();
+    final double? rawReservoirUnits = _asDouble(
+      deviceInfo['reservoirRemainingUnits'] ??
+          deviceInfo['reservoirAmount'] ??
+          data['reservoirRemainingUnits'] ??
+          data['reservoirAmount'],
+    );
+    final double? reservoirUnits =
+        (rawReservoirUnits != null && rawReservoirUnits > 0)
+            ? rawReservoirUnits
+            : null;
 
-    final int? pumpBattery = (deviceInfo['pumpBatteryLevel'] ??
-            deviceInfo['deviceBatteryLevel'] ??
-            deviceInfo['batteryLevelPercent'] ??
-            deviceInfo['medicalDeviceBatteryLevelPercent'] ??
-            data['medicalDeviceBatteryLevelPercent'] ??
-            data['conduitBatteryLevel'] as num?)
-        ?.toInt()
-        .clamp(0, 100);
+    final int? pumpBattery = _asInt(
+      deviceInfo['pumpBatteryLevel'] ??
+          deviceInfo['deviceBatteryLevel'] ??
+          deviceInfo['batteryLevelPercent'] ??
+          deviceInfo['medicalDeviceBatteryLevelPercent'] ??
+          data['medicalDeviceBatteryLevelPercent'] ??
+          data['conduitBatteryLevel'],
+    )?.clamp(0, 100);
 
-    final int? sensorMinutesLeft = (data['sensorDurationMinutes'] ??
-            deviceInfo['sensorDurationMinutes'] as num?)
-        ?.toInt();
+    final int? sensorMinutesLeft = _asInt(
+      data['sensorDurationMinutes'] ?? deviceInfo['sensorDurationMinutes'],
+    );
+    if (sensorMinutesLeft != null) {
+      if (sensorMinutesLeft <= 0) {
+        addAlert(SensorAlert(
+          code: 'CHANGE_SENSOR',
+          titlePt: 'Mudar sensor',
+          messagePt: 'Tempo útil do sensor terminado. Substitui o sensor.',
+          severity: SensorAlertSeverity.critical,
+          invalidatesCurrentSg: false,
+          timestamp: now,
+        ));
+      } else if (sensorMinutesLeft <= 720) {
+        final hrs = (sensorMinutesLeft / 60).ceil();
+        addAlert(SensorAlert(
+          code: 'SENSOR_EXPIRING_SOON',
+          titlePt: 'Sensor termina em ~${hrs}h',
+          messagePt: 'Prepara a substituição do sensor nas próximas horas.',
+          severity: SensorAlertSeverity.info,
+          invalidatesCurrentSg: false,
+          timestamp: now,
+        ));
+      }
+    }
 
     final List<SgReading> sgHistory = [];
     final rawSgs = data['sgs'];
@@ -1792,15 +2166,21 @@ class CareLinkService {
       for (final item in rawSgs) {
         if (item is! Map) continue;
         final sgEntry = Map<String, dynamic>.from(item);
-        final val = (sgEntry['sg'] as num?)?.toInt() ?? 0;
-        final dtStr = (sgEntry['datetime'] ?? sgEntry['dateTime'])?.toString();
-        final dt = dtStr != null ? DateTime.tryParse(dtStr) : null;
+        final entryState = sgEntry['sensorState']?.toString().trim();
+        // Exclude any sensor error / updating / warmup / invalid points completely!
+        if (SensorAlert.isErrorSensorState(entryState)) {
+          continue;
+        }
+        final val = _asInt(sgEntry['sg']) ?? 0;
+        if (val < 20 || val > 600) continue;
+        final dt = _parseCareLinkTimestamp(sgEntry, anchorTime: anchorTime);
         if (dt != null) {
           final reading = SgReading(
             sg: val,
             timestamp: dt,
             origin: TelemetryOrigin.carelink,
             sourceId: sgEntry['version']?.toString(),
+            sensorState: entryState,
           );
           if (reading.isValidAt(now)) {
             sgHistory.add(reading);
@@ -1809,16 +2189,27 @@ class CareLinkService {
       }
     }
 
-    final resolvedSg =
-        sgValue ?? (sgHistory.isNotEmpty ? sgHistory.last.sg : null);
-    final resolvedDateTime = sgDateTime ??
-        (sgHistory.isNotEmpty ? sgHistory.last.timestamp : null);
+    sgHistory.sort((a, b) => a.timestamp.compareTo(b.timestamp));
+
+    // Only fall back to sgHistory.last when there is NO active sensor fault
+    // invalidating the current reading!
+    final bool currentSensorInvalidated = lastSgHasFault ||
+        sensorAlerts.any((a) => a.invalidatesCurrentSg);
+
+    final resolvedSg = currentSensorInvalidated
+        ? null
+        : (sgValue ?? (sgHistory.isNotEmpty ? sgHistory.last.sg : null));
+    final resolvedDateTime = currentSensorInvalidated
+        ? null
+        : (sgDateTime ??
+            (sgHistory.isNotEmpty ? sgHistory.last.timestamp : null));
 
     if (resolvedSg != null && resolvedDateTime != null) {
       final candidate = SgReading(
         sg: resolvedSg,
         timestamp: resolvedDateTime,
         origin: TelemetryOrigin.carelink,
+        sensorState: lastSgSensorState,
       );
       if (candidate.isValidAt(now) &&
           !sgHistory.any(
@@ -1829,19 +2220,49 @@ class CareLinkService {
     }
     sgHistory.sort((a, b) => a.timestamp.compareTo(b.timestamp));
 
+    // Detect whether the 780G pump / SmartGuard has already suspended insulin delivery
+    final therapyState = data['therapyAlgorithmState'] is Map
+        ? Map<String, dynamic>.from(data['therapyAlgorithmState'] as Map)
+        : <String, dynamic>{};
+    final basalMap = data['basal'] is Map
+        ? Map<String, dynamic>.from(data['basal'] as Map)
+        : <String, dynamic>{};
+    final upperSys = (systemStatusMessage ?? '').toUpperCase();
+    final bool isSuspended = data['pumpSuspended'] == true ||
+        therapyState['pumpSuspended'] == true ||
+        basalMap['suspended'] == true ||
+        upperSys.contains('SUSPEND') ||
+        upperSys.contains('NO_DELIVERY') ||
+        sensorAlerts.any((a) => a.code.toUpperCase().contains('SUSPEND'));
+    final String? suspensionReason = !isSuspended
+        ? null
+        : (upperSys.contains('SUSPENDED_ON_LOW')
+            ? 'Suspensão por baixa (SmartGuard)'
+            : (upperSys.contains('SUSPENDED_BEFORE_LOW')
+                ? 'Suspensão antes de baixa (SmartGuard)'
+                : (upperSys.contains('NO_DELIVERY')
+                    ? 'Sem administração de insulina'
+                    : 'Insulina suspensa pela bomba')));
+
     return PumpTelemetry(
       sgValue: resolvedSg,
       sgDateTime: resolvedDateTime,
-      sgTrend: lastSgTrend,
+      sgTrend: resolvedSg != null ? lastSgTrend : 'NONE',
       sgOrigin: TelemetryOrigin.carelink,
       activeInsulin: activeInsulin,
       reservoirRemaining: reservoirUnits,
       pumpBatteryPercent: pumpBattery,
       pumpBatteryLabel: pumpBattery != null ? '$pumpBattery%' : null,
       sensorMinutesLeft: sensorMinutesLeft,
+      sensorState: lastSgSensorState ?? rootSensorState,
+      systemStatusMessage: systemStatusMessage,
+      isInsulinSuspended: isSuspended,
+      suspensionReason: suspensionReason,
+      sensorAlerts: sensorAlerts,
       sgHistory: sgHistory,
       mealMarkers: mealMarkers,
       bolusMarkers: bolusMarkers,
+      bgMarkers: bgMarkers,
       autoBasalMarkers: autoBasalMarkers,
       dataSource: 'CareLink EU',
     );
@@ -1975,7 +2396,33 @@ class CareLinkService {
   Future<void> cacheTelemetry(PumpTelemetry telemetry) async {
     try {
       final prefs = await _prefsProvider();
-      await prefs?.setString(prefKeyCachedTelemetry, telemetry.encode());
+      // Keep only the latest 24h (max 320 points) inside cached_pump_telemetry_json
+      // because the full 30-day history is persisted separately in TelemetryHistoryStore.
+      // This shrinks FlutterSharedPreferences.xml from ~3.1 MB down to ~220 KB!
+      final compactSg = telemetry.sgHistory.length > 320
+          ? telemetry.sgHistory.sublist(telemetry.sgHistory.length - 320)
+          : telemetry.sgHistory;
+      final compactMeals = telemetry.mealMarkers.length > 60
+          ? telemetry.mealMarkers.sublist(telemetry.mealMarkers.length - 60)
+          : telemetry.mealMarkers;
+      final compactBoluses = telemetry.bolusMarkers.length > 100
+          ? telemetry.bolusMarkers.sublist(telemetry.bolusMarkers.length - 100)
+          : telemetry.bolusMarkers;
+      final compactBgs = telemetry.bgMarkers.length > 60
+          ? telemetry.bgMarkers.sublist(telemetry.bgMarkers.length - 60)
+          : telemetry.bgMarkers;
+      final compactAutoBasals = telemetry.autoBasalMarkers.length > 120
+          ? telemetry.autoBasalMarkers
+              .sublist(telemetry.autoBasalMarkers.length - 120)
+          : telemetry.autoBasalMarkers;
+      final compact = telemetry.copyWith(
+        sgHistory: compactSg,
+        mealMarkers: compactMeals,
+        bolusMarkers: compactBoluses,
+        bgMarkers: compactBgs,
+        autoBasalMarkers: compactAutoBasals,
+      );
+      await prefs?.setString(prefKeyCachedTelemetry, compact.encode());
     } catch (e) {
       debugPrint('CareLinkService.cacheTelemetry warning: ${e.runtimeType}');
     }

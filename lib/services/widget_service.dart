@@ -38,6 +38,7 @@ class WidgetService {
   }) async {
     try {
       final sanitizedRange = range.sanitized();
+      final primaryAlert = telemetry.primarySensorAlert;
       final futures = <Future<bool?>>[
         HomeWidget.saveWidgetData<String>(
           'target_low_mgdl',
@@ -50,6 +51,14 @@ class WidgetService {
         HomeWidget.saveWidgetData<String>(
           'carelink_reauth_required',
           careLinkReauthRequired ? 'true' : 'false',
+        ),
+        HomeWidget.saveWidgetData<String>(
+          'sensor_alert_title',
+          primaryAlert?.titlePt ?? '',
+        ),
+        HomeWidget.saveWidgetData<String>(
+          'sensor_alert_invalidates_sg',
+          (primaryAlert?.invalidatesCurrentSg == true) ? 'true' : 'false',
         ),
       ];
 

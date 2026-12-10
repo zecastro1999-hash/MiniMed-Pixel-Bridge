@@ -141,4 +141,24 @@ class MinimedRichNotificationServiceTest {
         assertTrue(staleContent.subText.contains("desatualizada"))
         assertEquals("132 mg/dL → · Insulina ativa: 1,25 U", staleContent.title)
     }
+
+    @Test
+    fun sensorAlertShowsImmediatelyInNotificationBody() {
+        val freshTs = nowMs - 60_000L
+        val alertContent = MinimedRichNotificationService.buildNotificationContent(
+            sgValue = null,
+            trendCode = "NONE",
+            trendArrow = null,
+            rawIob = "1.20 U",
+            predicted30mSg = null,
+            predicted30mValidated = false,
+            predicted30mReadingTsMs = null,
+            readingTimestampMs = freshTs,
+            nowMs = nowMs,
+            sensorAlertTitle = "Atualizar sensor"
+        )
+
+        assertEquals("⚠️ Atualizar sensor", alertContent.compactBody)
+        assertEquals("-- mg/dL · Insulina ativa: 1,20 U", alertContent.title)
+    }
 }

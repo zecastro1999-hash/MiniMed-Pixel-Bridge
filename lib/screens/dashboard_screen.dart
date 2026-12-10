@@ -1,11 +1,12 @@
 import 'dart:async';
-import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:health/health.dart';
 import 'package:intl/intl.dart';
-import '../main.dart';
 import '../models/pump_telemetry.dart';
 import '../services/carelink_service.dart';
+import '../services/emergency_alert_service.dart';
+import '../services/gemini_assistant_service.dart';
 import '../services/glucose_prediction_service.dart';
 import '../services/health_connect_service.dart';
 import '../services/notification_service.dart';
@@ -13,11 +14,18 @@ import '../services/sport_prediction_service.dart';
 import '../services/telemetry_history_store.dart';
 import '../services/time_in_range_service.dart';
 import '../services/widget_service.dart';
+import '../theme/app_theme.dart';
+import '../widgets/assistant_chat_tab.dart';
+import '../widgets/emergency_sos_widgets.dart';
+import '../widgets/glucose_chart_card.dart';
+import '../widgets/motion_widgets.dart';
 import '../widgets/settings_modals.dart';
 import '../widgets/tir_ring_painter.dart';
 
 class DashboardScreen extends StatefulWidget {
-  const DashboardScreen({super.key});
+  final AppThemeController? themeController;
+
+  const DashboardScreen({super.key, this.themeController});
 
   @override
   State<DashboardScreen> createState() => _DashboardScreenState();
@@ -25,10 +33,13 @@ class DashboardScreen extends StatefulWidget {
 
 class _DashboardScreenState extends State<DashboardScreen>
     with WidgetsBindingObserver {
+  late final AppThemeController _themeController;
   late final CareLinkService _careLinkService;
   final HealthConnectService _healthConnectService = HealthConnectService();
   final NotificationService _notificationService = NotificationService();
   final TelemetryHistoryStore _historyStore = TelemetryHistoryStore();
+  final GeminiAssistantService _assistantService = GeminiAssistantService();
+  late final EmergencyAlertService _emergencyService;
 
   int _selectedTabIndex = 0;
   int _chartHours = 6;
@@ -40,6 +51,13 @@ class _DashboardScreenState extends State<DashboardScreen>
   FitbitHealthMetrics _fitbitMetrics = const FitbitHealthMetrics();
   TargetRangeConfig _targetRange = TargetRangeConfig.defaultRange;
   ManualWorkoutSession? _manualWorkout;
+  AlcoholContext? _alcoholContext;
+  List<AssistantChatMessage> _chatMessages = const [];
+  bool _isSendingChat = false;
+  bool _hasGeminiKey = false;
+  EmergencyAlertConfig _emergencyConfig = const EmergencyAlertConfig();
+  bool _smsPermissionGranted = false;
+  bool _isEmergencyDialogOpen = false;
   CareLinkSessionStatus _careLinkStatus = CareLinkSessionStatus.unconfigured;
   CareLinkRefreshDiagnostics? _refreshDiag;
   SyncDiagnosticsSnapshot _diagSnapshot = const SyncDiagnosticsSnapshot();
@@ -59,10 +77,14 @@ class _DashboardScreenState extends State<DashboardScreen>
 
   StreamSubscription<InterceptedSgNotification>? _notifSub;
   Timer? _clockTimer;
+  final ValueNotifier<DateTime> _clockTick = ValueNotifier(DateTime.now());
 
   @override
   void initState() {
     super.initState();
+    _themeController = widget.themeController ?? AppThemeController();
+    _emergencyService =
+        EmergencyAlertService(geminiService: _assistantService);
     _careLinkService = CareLinkService(
       onStatusChanged: (status) {
         if (mounted && _careLinkStatus != status) {
@@ -72,7 +94,7 @@ class _DashboardScreenState extends State<DashboardScreen>
     );
     WidgetsBinding.instance.addObserver(this);
     _clockTimer = Timer.periodic(const Duration(seconds: 30), (_) {
-      if (mounted) setState(() {});
+      if (mounted) _clockTick.value = DateTime.now();
     });
     _initializeBridge();
   }
@@ -81,6 +103,7 @@ class _DashboardScreenState extends State<DashboardScreen>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _clockTimer?.cancel();
+    _clockTick.dispose();
     _notifSub?.cancel();
     _notificationService.dispose();
     super.dispose();
@@ -96,93 +119,332 @@ class _DashboardScreenState extends State<DashboardScreen>
   Future<void> _initializeBridge() async {
     setState(() => _isLoading = true);
 
-    _targetRange = await _historyStore.loadTargetRange();
-    _manualWorkout = await _historyStore.loadManualWorkout();
-    final persistedHistory = await _historyStore.loadSgHistory();
-
-    final cachedFitbit = await _healthConnectService.loadCachedFitbitMetrics();
-    if (cachedFitbit != null && mounted) {
-      setState(() {
-        _fitbitMetrics = cachedFitbit;
-        if (cachedFitbit.authorized) {
-          _healthPermissionsGranted = true;
-        }
-      });
-    }
-
     _notificationService.startListening();
     _notifSub = _notificationService.onSgIntercepted.listen((event) async {
       await _handleIncomingNativeEvent(event);
     });
 
-    await _checkSystemPermissions();
-    await _notificationService.scanActiveNotifications();
-    final localState = await _notificationService.getLocalBridgeState();
-
-    var latest = await _careLinkService.fetchLatestTelemetry();
-    latest = NotificationService.mergeLocalBridgeState(latest, localState);
-
-    final mergedHistory = await _historyStore.mergeAndSaveSgHistory([
-      ...persistedHistory,
-      ...latest.sgHistory,
+    // PHASE 1: Instant parallel local cache & 30-day persisted history hydration
+    final localResults = await Future.wait<dynamic>([
+      _historyStore.loadTargetRange(),
+      _historyStore.loadManualWorkout(),
+      _historyStore.loadSgHistory(),
+      _historyStore.loadMeals(),
+      _historyStore.loadBoluses(),
+      _historyStore.loadBgReadings(),
+      _historyStore.loadAutoBasals(),
+      _careLinkService.getCachedTelemetry(),
+      _healthConnectService.loadCachedFitbitMetrics(),
+      _notificationService.getLocalBridgeState(),
+      _careLinkService.getSessionStatus(),
+      _careLinkService.inspectStoredRefresh(),
+      _historyStore.loadAlcoholContext(),
+      _assistantService.loadChatHistory(),
+      _assistantService.hasApiKey(),
+      _emergencyService.loadConfig(),
+      _emergencyService.isSendSmsPermissionGranted(),
     ]);
-    final mergedMeals =
-        await _historyStore.mergeAndSaveMeals(latest.mealMarkers);
-    latest = latest.copyWith(
-      sgHistory: mergedHistory,
-      mealMarkers: mergedMeals,
+
+    _targetRange = localResults[0] as TargetRangeConfig;
+    _manualWorkout = localResults[1] as ManualWorkoutSession?;
+    final persistedHistory = localResults[2] as List<SgReading>;
+    final persistedMeals = localResults[3] as List<MealMarker>;
+    final persistedBoluses = localResults[4] as List<BolusMarker>;
+    final persistedBg = localResults[5] as List<BgReadingMarker>;
+    final persistedAutoBasals = localResults[6] as List<AutoBasalMarker>;
+    final cachedTelemetry = localResults[7] as PumpTelemetry?;
+    final cachedFitbit = localResults[8] as FitbitHealthMetrics?;
+    final localState = localResults[9] as Map<String, dynamic>?;
+    final cachedStatus = localResults[10] as CareLinkSessionStatus;
+    final cachedRefreshDiag = localResults[11] as CareLinkRefreshDiagnostics;
+    final loadedAlcohol = localResults[12] as AlcoholContext?;
+    final loadedChat = localResults[13] as List<AssistantChatMessage>;
+    final hasKey = localResults[14] as bool;
+    final loadedEmergencyConfig = localResults[15] as EmergencyAlertConfig;
+    final smsGranted = localResults[16] as bool;
+
+    var initialTelemetry = cachedTelemetry ?? PumpTelemetry.empty();
+    initialTelemetry =
+        NotificationService.mergeLocalBridgeState(initialTelemetry, localState);
+
+    final combinedSg = _mergeSgLists(persistedHistory, initialTelemetry.sgHistory);
+    final combinedMeals =
+        _mergeMealLists(persistedMeals, initialTelemetry.mealMarkers);
+    final combinedBoluses =
+        _mergeBolusLists(persistedBoluses, initialTelemetry.bolusMarkers);
+    final combinedBg = _mergeBgLists(persistedBg, initialTelemetry.bgMarkers);
+    final combinedAutoBasals = _mergeAutoBasalLists(
+      persistedAutoBasals,
+      initialTelemetry.autoBasalMarkers,
     );
 
-    if (latest.sgValue == null && mergedHistory.isNotEmpty) {
-      final last = mergedHistory.last;
-      latest = latest.copyWith(
+    initialTelemetry = initialTelemetry.copyWith(
+      sgHistory: combinedSg,
+      mealMarkers: combinedMeals,
+      bolusMarkers: combinedBoluses,
+      bgMarkers: combinedBg,
+      autoBasalMarkers: combinedAutoBasals,
+    );
+
+    if (initialTelemetry.sgValue == null &&
+        !initialTelemetry.hasActiveSensorFault &&
+        combinedSg.isNotEmpty) {
+      final last = combinedSg.last;
+      initialTelemetry = initialTelemetry.copyWith(
         sgValue: last.sg,
         sgDateTime: last.timestamp,
         sgOrigin: last.origin,
       );
     }
 
-    await _careLinkService.cacheTelemetry(latest);
-
-    final fitbit = await _healthConnectService.fetchFitbitMetrics24h(
-      requestPermissionIfMissing: false,
-    );
-    await _healthConnectService.syncTelemetryToHealthConnect(
-      latest,
-      requestPermissionIfMissing: false,
-    );
-
-    final status = await _careLinkService.getSessionStatus();
-    final refreshDiag = await _careLinkService.inspectStoredRefresh();
-    final diag = await _healthConnectService.loadDiagnosticsSnapshot();
-
-    await _pushWidgetAndNotification(
-      telemetry: latest,
-      fitbit: fitbit,
-      careLinkReauthRequired: status == CareLinkSessionStatus.reauthRequired,
-    );
-
     if (mounted) {
       setState(() {
-        _telemetry = latest;
-        _fitbitMetrics = fitbit;
-        if (fitbit.authorized) _healthPermissionsGranted = true;
-        _careLinkStatus = status;
-        _refreshDiag = refreshDiag;
-        _diagSnapshot = diag;
+        _telemetry = initialTelemetry;
+        if (cachedFitbit != null) {
+          _fitbitMetrics = cachedFitbit;
+          if (cachedFitbit.authorized) _healthPermissionsGranted = true;
+        }
+        _alcoholContext = loadedAlcohol;
+        _chatMessages = loadedChat;
+        _hasGeminiKey = hasKey;
+        _emergencyConfig = loadedEmergencyConfig;
+        _smsPermissionGranted = smsGranted;
+        _careLinkStatus = cachedStatus;
+        _refreshDiag = cachedRefreshDiag;
         _isLoading = false;
       });
     }
+
+    // PHASE 2: Non-blocking live network, Health Connect & permissions sync
+    unawaited(_hydrateLiveInBackground());
   }
 
-  Future<void> _handleIncomingNativeEvent(InterceptedSgNotification event) async {
+  List<SgReading> _mergeSgLists(List<SgReading> a, List<SgReading> b) {
+    final now = DateTime.now();
+    final map = <int, SgReading>{};
+    for (final r in [...a, ...b]) {
+      if (r.hasSensorFault || !r.isValidAt(now)) continue;
+      map[r.utcEpochMinute] = r;
+    }
+    final list = map.values.toList()
+      ..sort((x, y) => x.timestamp.compareTo(y.timestamp));
+    return list;
+  }
+
+  List<MealMarker> _mergeMealLists(List<MealMarker> a, List<MealMarker> b) {
+    final out = List<MealMarker>.from(a);
+    for (final m in b) {
+      final exists = out.any(
+        (x) =>
+            (x.carbsGrams - m.carbsGrams).abs() < 0.5 &&
+            x.timestamp.difference(m.timestamp).inMinutes.abs() <= 2,
+      );
+      if (!exists) out.add(m);
+    }
+    out.sort((x, y) => x.timestamp.compareTo(y.timestamp));
+    return out;
+  }
+
+  List<BolusMarker> _mergeBolusLists(List<BolusMarker> a, List<BolusMarker> b) {
+    final out = List<BolusMarker>.from(a);
+    for (final item in b) {
+      final exists = out.any(
+        (x) =>
+            (x.insulinUnits - item.insulinUnits).abs() < 0.05 &&
+            x.timestamp.difference(item.timestamp).inMinutes.abs() <= 2,
+      );
+      if (!exists) out.add(item);
+    }
+    out.sort((x, y) => x.timestamp.compareTo(y.timestamp));
+    return out;
+  }
+
+  List<BgReadingMarker> _mergeBgLists(
+    List<BgReadingMarker> a,
+    List<BgReadingMarker> b,
+  ) {
+    final out = List<BgReadingMarker>.from(a);
+    for (final item in b) {
+      final exists = out.any(
+        (x) =>
+            (x.bgValue - item.bgValue).abs() <= 1 &&
+            x.timestamp.difference(item.timestamp).inMinutes.abs() <= 2,
+      );
+      if (!exists) out.add(item);
+    }
+    out.sort((x, y) => x.timestamp.compareTo(y.timestamp));
+    return out;
+  }
+
+  List<AutoBasalMarker> _mergeAutoBasalLists(
+    List<AutoBasalMarker> a,
+    List<AutoBasalMarker> b,
+  ) {
+    final out = List<AutoBasalMarker>.from(a);
+    for (final item in b) {
+      final exists = out.any(
+        (x) =>
+            (x.bolusAmount - item.bolusAmount).abs() < 0.005 &&
+            x.timestamp.difference(item.timestamp).inSeconds.abs() < 60,
+      );
+      if (!exists) out.add(item);
+    }
+    out.sort((x, y) => x.timestamp.compareTo(y.timestamp));
+    return out;
+  }
+
+  Future<void> _hydrateLiveInBackground() async {
+    if (_isSyncing) return;
+    if (mounted) setState(() => _isSyncing = true);
+
+    try {
+      // STAGE 1 (Fast ~0.5s): CareLink + Local Bridge -> update UI immediately!
+      await _notificationService.scanActiveNotifications();
+      final stage1 = await Future.wait<dynamic>([
+        _checkSystemPermissions(),
+        _notificationService.getLocalBridgeState(),
+        _careLinkService.fetchLatestTelemetry(),
+      ]);
+
+      final localState = stage1[1] as Map<String, dynamic>?;
+      var latest = stage1[2] as PumpTelemetry;
+      latest = NotificationService.mergeLocalBridgeState(latest, localState);
+
+      final mergedHistory =
+          await _historyStore.mergeAndSaveSgHistory(latest.sgHistory);
+      final mergedMeals =
+          await _historyStore.mergeAndSaveMeals(latest.mealMarkers);
+      final mergedBoluses =
+          await _historyStore.mergeAndSaveBoluses(latest.bolusMarkers);
+      final mergedBg =
+          await _historyStore.mergeAndSaveBgReadings(latest.bgMarkers);
+      final mergedAutoBasals =
+          await _historyStore.mergeAndSaveAutoBasals(latest.autoBasalMarkers);
+
+      latest = latest.copyWith(
+        sgHistory: mergedHistory,
+        mealMarkers: mergedMeals,
+        bolusMarkers: mergedBoluses,
+        bgMarkers: mergedBg,
+        autoBasalMarkers: mergedAutoBasals,
+      );
+
+      if (latest.sgValue == null &&
+          !latest.hasActiveSensorFault &&
+          mergedHistory.isNotEmpty) {
+        final last = mergedHistory.last;
+        latest = latest.copyWith(
+          sgValue: last.sg,
+          sgDateTime: last.timestamp,
+          sgOrigin: last.origin,
+        );
+      }
+
+      await _careLinkService.cacheTelemetry(latest);
+
+      final metaResults = await Future.wait<dynamic>([
+        _careLinkService.getSessionStatus(),
+        _careLinkService.inspectStoredRefresh(),
+        _healthConnectService.loadDiagnosticsSnapshot(),
+      ]);
+      final status = metaResults[0] as CareLinkSessionStatus;
+      final refreshDiag = metaResults[1] as CareLinkRefreshDiagnostics;
+      final diag = metaResults[2] as SyncDiagnosticsSnapshot;
+
+      if (mounted) {
+        setState(() {
+          _telemetry = latest;
+          if (diag.glucoseWriteGranted) {
+            _healthPermissionsGranted = true;
+          }
+          _careLinkStatus = status;
+          _refreshDiag = refreshDiag;
+          _diagSnapshot = diag;
+          _isSyncing = false;
+        });
+      }
+
+      // STAGE 2 (Non-blocking): Health Connect & Fitbit run without blocking UI
+      unawaited(_syncHealthAndAlertsDeferred(
+        telemetry: latest,
+        status: status,
+        minFitbitCacheAge: const Duration(minutes: 3),
+      ));
+    } catch (_) {
+      if (mounted) {
+        setState(() => _isSyncing = false);
+      }
+    }
+  }
+
+  Future<void> _syncHealthAndAlertsDeferred({
+    required PumpTelemetry telemetry,
+    required CareLinkSessionStatus status,
+    Duration minFitbitCacheAge = const Duration(minutes: 3),
+  }) async {
+    try {
+      final results = await Future.wait<dynamic>([
+        _healthConnectService.fetchFitbitMetrics24h(
+          requestPermissionIfMissing: false,
+          minCacheAge: minFitbitCacheAge,
+        ),
+        _healthConnectService.fetchGlucoseHistory30d(),
+      ]);
+      final fitbit = results[0] as FitbitHealthMetrics;
+      final hc30dHistory = results[1] as List<SgReading>;
+
+      var updated = telemetry;
+      if (hc30dHistory.isNotEmpty) {
+        final mergedHistory =
+            await _historyStore.mergeAndSaveSgHistory(hc30dHistory);
+        updated = updated.copyWith(sgHistory: mergedHistory);
+      }
+
+      await _healthConnectService.syncTelemetryToHealthConnect(
+        updated,
+        requestPermissionIfMissing: false,
+      );
+      final diag = await _healthConnectService.loadDiagnosticsSnapshot();
+
+      await _pushWidgetAndNotification(
+        telemetry: updated,
+        fitbit: fitbit,
+        careLinkReauthRequired: status == CareLinkSessionStatus.reauthRequired,
+      );
+      unawaited(_maybeTriggerProactiveDropAlert(
+        telemetry: updated,
+        fitbit: fitbit,
+      ));
+      unawaited(_maybeTriggerEmergencyCountdown(
+        telemetry: updated,
+        fitbit: fitbit,
+      ));
+
+      if (mounted) {
+        setState(() {
+          if (hc30dHistory.isNotEmpty) _telemetry = updated;
+          _fitbitMetrics = fitbit;
+          if (fitbit.authorized || diag.glucoseWriteGranted) {
+            _healthPermissionsGranted = true;
+          }
+          _diagSnapshot = diag;
+        });
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _handleIncomingNativeEvent(
+    InterceptedSgNotification event,
+  ) async {
     final now = DateTime.now();
     var incomingHistory = List<SgReading>.from(_telemetry.sgHistory);
     final origin = event.eventType == 'accessibility'
         ? TelemetryOrigin.accessibility
         : TelemetryOrigin.notification;
 
-    if (event.sgValue != null) {
+    final bool invalidatesSg = event.sensorAlert?.invalidatesCurrentSg == true;
+
+    if (!invalidatesSg && event.sgValue != null) {
       final candidate = SgReading(
         sg: event.sgValue!,
         timestamp: event.timestamp,
@@ -212,28 +474,74 @@ class _DashboardScreenState extends State<DashboardScreen>
       }
     }
 
+    var updatedBoluses = List<BolusMarker>.from(_telemetry.bolusMarkers);
+    if (event.bolusUnits != null && event.bolusUnits! > 0) {
+      final bolus = BolusMarker(
+        insulinUnits: event.bolusUnits!,
+        timestamp: event.timestamp,
+        bolusType: event.bolusType ?? 'MANUAL',
+        origin: origin,
+      );
+      if (bolus.isValidAt(now)) {
+        updatedBoluses = await _historyStore.mergeAndSaveBoluses([
+          ...updatedBoluses,
+          bolus,
+        ]);
+      }
+    }
+
+    var updatedBg = List<BgReadingMarker>.from(_telemetry.bgMarkers);
+    if (event.manualBgValue != null &&
+        event.manualBgValue! >= 20 &&
+        event.manualBgValue! <= 600) {
+      final bg = BgReadingMarker(
+        bgValue: event.manualBgValue!,
+        timestamp: event.timestamp,
+        isCalibration: event.manualBgIsCalibration,
+        origin: origin,
+      );
+      if (bg.isValidAt(now)) {
+        updatedBg = await _historyStore.mergeAndSaveBgReadings([
+          ...updatedBg,
+          bg,
+        ]);
+      }
+    }
+
+    final updatedAlerts = List<SensorAlert>.from(_telemetry.sensorAlerts);
+    if (event.sensorAlert != null) {
+      updatedAlerts.removeWhere((a) => a.code == event.sensorAlert!.code);
+      updatedAlerts.insert(0, event.sensorAlert!);
+    } else if (event.sgValue != null) {
+      updatedAlerts.removeWhere((a) => a.invalidatesCurrentSg);
+    }
+
     final sourceLabel =
         event.eventType == 'accessibility' ? 'MiniMed Ecrã' : 'MiniMed Notif.';
 
     final updated = _telemetry.copyWith(
-      sgValue: event.sgValue ?? _telemetry.sgValue,
+      sgValue: invalidatesSg ? null : (event.sgValue ?? _telemetry.sgValue),
+      clearSgValue: invalidatesSg,
       sgDateTime:
-          event.sgValue != null ? event.timestamp : _telemetry.sgDateTime,
-      sgTrend: event.sgValue != null ? event.trend : _telemetry.sgTrend,
-      sgOrigin: event.sgValue != null ? origin : _telemetry.sgOrigin,
+          (!invalidatesSg && event.sgValue != null) ? event.timestamp : _telemetry.sgDateTime,
+      sgTrend: (!invalidatesSg && event.sgValue != null) ? event.trend : _telemetry.sgTrend,
+      sgOrigin: (!invalidatesSg && event.sgValue != null) ? origin : _telemetry.sgOrigin,
       activeInsulin: event.activeInsulin ?? _telemetry.activeInsulin,
       reservoirRemaining:
           event.reservoirRemaining ?? _telemetry.reservoirRemaining,
       pumpBatteryPercent: event.pumpBatteryPercent,
-      clearPumpBatteryPercent: event.pumpBatteryPercent == null &&
-          event.pumpBatteryLabel != null,
+      clearPumpBatteryPercent:
+          event.pumpBatteryPercent == null && event.pumpBatteryLabel != null,
       pumpBatteryLabel: event.pumpBatteryLabel ?? _telemetry.pumpBatteryLabel,
       sensorBatteryLabel:
           event.sensorBatteryLabel ?? _telemetry.sensorBatteryLabel,
       sensorDaysRemaining:
           event.sensorDaysRemaining ?? _telemetry.sensorDaysRemaining,
+      sensorAlerts: updatedAlerts,
       sgHistory: incomingHistory,
       mealMarkers: updatedMeals,
+      bolusMarkers: updatedBoluses,
+      bgMarkers: updatedBg,
       dataSource: sourceLabel,
     );
 
@@ -252,11 +560,14 @@ class _DashboardScreenState extends State<DashboardScreen>
       telemetry: updated,
       fitbit: _fitbitMetrics,
     );
-
-    final diag = await _healthConnectService.loadDiagnosticsSnapshot();
-    if (mounted) {
-      setState(() => _diagSnapshot = diag);
-    }
+    unawaited(_maybeTriggerProactiveDropAlert(
+      telemetry: updated,
+      fitbit: _fitbitMetrics,
+    ));
+    unawaited(_maybeTriggerEmergencyCountdown(
+      telemetry: updated,
+      fitbit: _fitbitMetrics,
+    ));
   }
 
   Future<void> _pushWidgetAndNotification({
@@ -306,6 +617,7 @@ class _DashboardScreenState extends State<DashboardScreen>
 
       final fitbit = await _healthConnectService.fetchFitbitMetrics24h(
         requestPermissionIfMissing: false,
+        minCacheAge: const Duration(minutes: 3),
       );
       final diag = await _healthConnectService.loadDiagnosticsSnapshot();
       final status = await _careLinkService.getSessionStatus();
@@ -361,19 +673,26 @@ class _DashboardScreenState extends State<DashboardScreen>
   }
 
   Future<void> _checkSystemPermissions() async {
-    final notifOk = await _notificationService.isNotificationAccessGranted();
-    final postOk = await _notificationService.isPostNotificationsGranted();
-    final accessOk = await _notificationService.isAccessibilityAccessGranted();
-    final battOk = await _notificationService.isIgnoringBatteryOptimizations();
-    final glucoseWrite =
-        await _healthConnectService.hasGlucoseWritePermission();
-    final grantedFitbit = await _healthConnectService.getGrantedFitbitTypes();
-    final cachedFitbitAuth =
-        await _healthConnectService.getCachedFitbitAuthorized();
-    final diag = await _healthConnectService.loadDiagnosticsSnapshot();
+    final res = await Future.wait<dynamic>([
+      _notificationService.isNotificationAccessGranted(),
+      _notificationService.isPostNotificationsGranted(),
+      _notificationService.isAccessibilityAccessGranted(),
+      _notificationService.isIgnoringBatteryOptimizations(),
+      _healthConnectService.getCachedFitbitAuthorized(),
+      _healthConnectService.loadDiagnosticsSnapshot(),
+      _emergencyService.isSendSmsPermissionGranted(),
+    ]);
+
+    final notifOk = res[0] as bool;
+    final postOk = res[1] as bool;
+    final accessOk = res[2] as bool;
+    final battOk = res[3] as bool;
+    final cachedFitbitAuth = res[4] as bool;
+    final diag = res[5] as SyncDiagnosticsSnapshot;
+    final smsOk = res[6] as bool;
 
     final hcOk =
-        grantedFitbit.isNotEmpty || glucoseWrite || cachedFitbitAuth;
+        diag.fitbitReadGranted || diag.glucoseWriteGranted || cachedFitbitAuth;
     if (mounted) {
       setState(() {
         _notifAccessGranted = notifOk;
@@ -382,19 +701,26 @@ class _DashboardScreenState extends State<DashboardScreen>
         _batteryOptIgnored = battOk;
         _healthPermissionsGranted = hcOk;
         _diagSnapshot = diag;
+        _smsPermissionGranted = smsOk;
       });
     }
   }
 
   Future<void> _forceSyncAll() async {
     if (_isSyncing) return;
+    HapticFeedback.lightImpact();
     setState(() => _isSyncing = true);
 
     try {
+      // STAGE 1 (Fast & responsive): CareLink + Local Bridge immediately!
       await _notificationService.scanActiveNotifications();
-      final localState = await _notificationService.getLocalBridgeState();
+      final res = await Future.wait<dynamic>([
+        _notificationService.getLocalBridgeState(),
+        _careLinkService.fetchLatestTelemetry(),
+      ]);
 
-      var telemetry = await _careLinkService.fetchLatestTelemetry();
+      final localState = res[0] as Map<String, dynamic>?;
+      var telemetry = res[1] as PumpTelemetry;
       telemetry =
           NotificationService.mergeLocalBridgeState(telemetry, localState);
 
@@ -402,41 +728,48 @@ class _DashboardScreenState extends State<DashboardScreen>
           await _historyStore.mergeAndSaveSgHistory(telemetry.sgHistory);
       final mergedMeals =
           await _historyStore.mergeAndSaveMeals(telemetry.mealMarkers);
+      final mergedBoluses =
+          await _historyStore.mergeAndSaveBoluses(telemetry.bolusMarkers);
+      final mergedBg =
+          await _historyStore.mergeAndSaveBgReadings(telemetry.bgMarkers);
+      final mergedAutoBasals =
+          await _historyStore.mergeAndSaveAutoBasals(telemetry.autoBasalMarkers);
+
       telemetry = telemetry.copyWith(
         sgHistory: mergedHistory,
         mealMarkers: mergedMeals,
+        bolusMarkers: mergedBoluses,
+        bgMarkers: mergedBg,
+        autoBasalMarkers: mergedAutoBasals,
       );
       await _careLinkService.cacheTelemetry(telemetry);
 
-      await _healthConnectService.syncTelemetryToHealthConnect(
-        telemetry,
-        requestPermissionIfMissing: false,
-      );
-      final fitbit = await _healthConnectService.fetchFitbitMetrics24h(
-        requestPermissionIfMissing: false,
-      );
-
-      await _checkSystemPermissions();
-      final status = await _careLinkService.getSessionStatus();
-      final refreshDiag = await _careLinkService.inspectStoredRefresh();
-      final diag = await _healthConnectService.loadDiagnosticsSnapshot();
-
-      await _pushWidgetAndNotification(
-        telemetry: telemetry,
-        fitbit: fitbit,
-        careLinkReauthRequired: status == CareLinkSessionStatus.reauthRequired,
-      );
+      final meta = await Future.wait<dynamic>([
+        _checkSystemPermissions(),
+        _careLinkService.getSessionStatus(),
+        _careLinkService.inspectStoredRefresh(),
+        _healthConnectService.loadDiagnosticsSnapshot(),
+      ]);
+      final status = meta[1] as CareLinkSessionStatus;
+      final refreshDiag = meta[2] as CareLinkRefreshDiagnostics;
+      final diag = meta[3] as SyncDiagnosticsSnapshot;
 
       if (mounted) {
         setState(() {
           _telemetry = telemetry;
-          _fitbitMetrics = fitbit;
           _careLinkStatus = status;
           _refreshDiag = refreshDiag;
           _diagSnapshot = diag;
           _isSyncing = false;
         });
       }
+
+      // STAGE 2 (Non-blocking background): Health Connect & Fitbit refresh
+      unawaited(_syncHealthAndAlertsDeferred(
+        telemetry: telemetry,
+        status: status,
+        minFitbitCacheAge: const Duration(minutes: 2),
+      ));
     } catch (e) {
       if (mounted) {
         setState(() => _isSyncing = false);
@@ -517,25 +850,233 @@ class _DashboardScreenState extends State<DashboardScreen>
         isExerciseActiveOrRecovery: _currentSportEval.isExerciseActiveOrRecovery,
       );
 
+  ProactiveDropAssessment get _currentDropAssessment =>
+      GeminiAssistantService.assessDropRisk(
+        telemetry: _telemetry,
+        prediction30m: _currentPrediction30m,
+        sportEval: _currentSportEval,
+        alcoholContext: _alcoholContext,
+        targetRange: _targetRange,
+      );
+
+  Future<void> _setAlcoholContext(AlcoholContext? next) async {
+    if (next == null) {
+      await _historyStore.clearAlcoholContext();
+    } else {
+      await _historyStore.saveAlcoholContext(next);
+    }
+    if (mounted) {
+      setState(() => _alcoholContext = next);
+    }
+    if (next != null) {
+      unawaited(_maybeTriggerProactiveDropAlert(
+        telemetry: _telemetry,
+        fitbit: _fitbitMetrics,
+      ));
+    }
+  }
+
+  Future<void> _maybeTriggerProactiveDropAlert({
+    required PumpTelemetry telemetry,
+    required FitbitHealthMetrics fitbit,
+  }) async {
+    final sportEval = SportPredictionService.evaluate(
+      telemetry: telemetry,
+      fitbitMetrics: fitbit,
+      manualSession: _manualWorkout,
+    );
+    final pred30 = GlucosePredictionService.predict(
+      telemetry: telemetry,
+      isExerciseActiveOrRecovery: sportEval.isExerciseActiveOrRecovery,
+    );
+    final assessment = GeminiAssistantService.assessDropRisk(
+      telemetry: telemetry,
+      prediction30m: pred30,
+      sportEval: sportEval,
+      alcoholContext: _alcoholContext,
+      targetRange: _targetRange,
+    );
+    if (!await _assistantService.shouldEmitProactiveWarning(assessment)) {
+      return;
+    }
+    final warningMsg = await _assistantService.generateProactiveWarning(
+      telemetry: telemetry,
+      prediction30m: pred30,
+      sportEval: sportEval,
+      assessment: assessment,
+      alcoholContext: _alcoholContext,
+      targetRange: _targetRange,
+    );
+    final nextMessages = [..._chatMessages, warningMsg];
+    await _assistantService.saveChatHistory(nextMessages);
+    if (mounted) {
+      setState(() => _chatMessages = nextMessages);
+    }
+    await _notificationService.showProactiveDropAlert(
+      title: '⚠️ ${assessment.headlinePt}',
+      body: assessment.summaryPt,
+    );
+  }
+
+  Future<void> _openEmergencyCountdown({
+    required PumpTelemetry telemetry,
+    required FitbitHealthMetrics fitbit,
+    required bool manualSos,
+  }) async {
+    if (_isEmergencyDialogOpen || !mounted) return;
+    final sportEval = SportPredictionService.evaluate(
+      telemetry: telemetry,
+      fitbitMetrics: fitbit,
+      manualSession: _manualWorkout,
+    );
+    final pred30 = GlucosePredictionService.predict(
+      telemetry: telemetry,
+      isExerciseActiveOrRecovery: sportEval.isExerciseActiveOrRecovery,
+    );
+
+    _isEmergencyDialogOpen = true;
+    EmergencyDispatchResult? result;
+    try {
+      result = await showEmergencyCountdownDialog(
+        context: context,
+        emergencyService: _emergencyService,
+        config: _emergencyConfig,
+        telemetry: telemetry,
+        prediction30m: pred30,
+        sportEval: sportEval,
+        alcoholContext: _alcoholContext,
+        manualSos: manualSos,
+      );
+    } finally {
+      _isEmergencyDialogOpen = false;
+    }
+
+    if (result != null && mounted) {
+      final msg = result.anySent
+          ? 'SMS SOS enviado para ${result.recipientNames.join(" e ")}.'
+          : (result.errorMessage ?? 'Envio de SMS não concluído.');
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(msg)),
+      );
+    }
+  }
+
+  Future<void> _openManualSos() async {
+    await _openEmergencyCountdown(
+      telemetry: _telemetry,
+      fitbit: _fitbitMetrics,
+      manualSos: true,
+    );
+  }
+
+  Future<void> _maybeTriggerEmergencyCountdown({
+    required PumpTelemetry telemetry,
+    required FitbitHealthMetrics fitbit,
+  }) async {
+    if (!_emergencyConfig.autoSmsEnabled || _isEmergencyDialogOpen || !mounted) {
+      return;
+    }
+    final sportEval = SportPredictionService.evaluate(
+      telemetry: telemetry,
+      fitbitMetrics: fitbit,
+      manualSession: _manualWorkout,
+    );
+    final pred30 = GlucosePredictionService.predict(
+      telemetry: telemetry,
+      isExerciseActiveOrRecovery: sportEval.isExerciseActiveOrRecovery,
+    );
+    if (!EmergencyAlertService.isEmergencyCondition(
+      telemetry: telemetry,
+      prediction30m: pred30,
+      config: _emergencyConfig,
+    )) {
+      return;
+    }
+    if (await _emergencyService.isWithinCooldown()) return;
+    if (!mounted || _isEmergencyDialogOpen) return;
+
+    await _openEmergencyCountdown(
+      telemetry: telemetry,
+      fitbit: fitbit,
+      manualSos: false,
+    );
+  }
+
+  Future<void> _handleSendChatMessage(String text) async {
+    if (_isSendingChat) return;
+    final userMsg = AssistantChatMessage(
+      id: 'user_${DateTime.now().microsecondsSinceEpoch}',
+      text: text,
+      isUser: true,
+      timestamp: DateTime.now(),
+    );
+    final withUser = [..._chatMessages, userMsg];
+    setState(() {
+      _chatMessages = withUser;
+      _isSendingChat = true;
+    });
+    await _assistantService.saveChatHistory(withUser);
+
+    final sportEval = _currentSportEval;
+    final pred30 = _currentPrediction30m;
+    final assessment = _currentDropAssessment;
+
+    final reply = await _assistantService.sendUserMessage(
+      userText: text,
+      history: _chatMessages,
+      telemetry: _telemetry,
+      prediction30m: pred30,
+      sportEval: sportEval,
+      assessment: assessment,
+      alcoholContext: _alcoholContext,
+      targetRange: _targetRange,
+    );
+
+    final updated = [...withUser, reply];
+    await _assistantService.saveChatHistory(updated);
+    if (mounted) {
+      setState(() {
+        _chatMessages = updated;
+        _isSendingChat = false;
+      });
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: EspressoPalette.background,
+    final p = AppPalette.of(context);
+    final tt = Theme.of(context).textTheme;
+    final bool isDark = p.brightness == Brightness.dark;
+    final overlayStyle = SystemUiOverlayStyle(
+      statusBarColor: Colors.transparent,
+      statusBarIconBrightness: isDark ? Brightness.light : Brightness.dark,
+      statusBarBrightness: p.brightness,
+      systemNavigationBarColor: p.cardPrimary,
+      systemNavigationBarIconBrightness:
+          isDark ? Brightness.light : Brightness.dark,
+    );
+
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: overlayStyle,
+      child: Scaffold(
+      backgroundColor: p.scaffoldBg,
       appBar: AppBar(
-        backgroundColor: EspressoPalette.background,
+        backgroundColor: p.scaffoldBg,
         surfaceTintColor: Colors.transparent,
+        titleSpacing: 16,
         title: Row(
           children: [
             Container(
-              padding: const EdgeInsets.all(8),
+              padding: const EdgeInsets.all(9),
               decoration: BoxDecoration(
-                color: EspressoPalette.cardBrown,
+                color: p.cardHero,
                 borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: p.borderSubtle),
               ),
-              child: const Icon(
+              child: Icon(
                 Icons.water_drop_rounded,
-                color: EspressoPalette.peachAccent,
-                size: 20,
+                color: p.accent,
+                size: 19,
               ),
             ),
             const SizedBox(width: 12),
@@ -543,25 +1084,25 @@ class _DashboardScreenState extends State<DashboardScreen>
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Text(
+                  Text(
                     'MiniMed 780G',
-                    style: TextStyle(
-                      fontSize: 18,
-                      fontWeight: FontWeight.w700,
-                      color: EspressoPalette.creamText,
-                    ),
+                    style: tt.titleLarge,
                     overflow: TextOverflow.ellipsis,
                   ),
-                  Text(
-                    _careLinkStatus.labelPt,
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      color:
-                          _careLinkStatus == CareLinkSessionStatus.reauthRequired
-                              ? const Color(0xFFFFB4AB)
-                              : EspressoPalette.sandAccent,
+                  AnimatedSwitcher(
+                    duration: const Duration(milliseconds: 220),
+                    child: Text(
+                      _careLinkStatus.labelPt,
+                      key: ValueKey(_careLinkStatus),
+                      style: tt.labelSmall!.copyWith(
+                        fontSize: 11.5,
+                        color:
+                            _careLinkStatus == CareLinkSessionStatus.reauthRequired
+                                ? p.hypoAlert
+                                : p.textSecondary,
+                      ),
+                      overflow: TextOverflow.ellipsis,
                     ),
-                    overflow: TextOverflow.ellipsis,
                   ),
                 ],
               ),
@@ -569,146 +1110,521 @@ class _DashboardScreenState extends State<DashboardScreen>
           ],
         ),
         actions: [
-          IconButton(
-            tooltip: 'Sincronizar agora',
-            onPressed: _isSyncing ? null : _forceSyncAll,
-            icon: _isSyncing
-                ? const SizedBox(
-                    width: 18,
-                    height: 18,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 2,
-                      color: EspressoPalette.peachAccent,
-                    ),
-                  )
-                : const Icon(
-                    Icons.sync_rounded,
-                    color: EspressoPalette.creamText,
-                  ),
+          Padding(
+            padding: const EdgeInsets.only(right: 4),
+            child: TextButton.icon(
+              onPressed: _openManualSos,
+              style: TextButton.styleFrom(
+                foregroundColor: p.hypoAlert,
+                backgroundColor: p.hypoSurface,
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                minimumSize: const Size(0, 34),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  side: BorderSide(color: p.hypoAlert.withValues(alpha: 0.42)),
+                ),
+              ),
+              icon: const Icon(Icons.emergency_rounded, size: 16),
+              label: Text(
+                'SOS',
+                style: tt.labelMedium!.copyWith(
+                  color: p.hypoAlert,
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.only(right: 6),
+            child: IconButton(
+              tooltip: 'Sincronizar agora',
+              onPressed: _isSyncing ? null : _forceSyncAll,
+              icon: SpinningSyncIcon(
+                spinning: _isSyncing,
+                color: _isSyncing ? p.accent : p.textPrimary,
+              ),
+            ),
           ),
         ],
+        bottom: PreferredSize(
+          preferredSize: const Size.fromHeight(3.5),
+          child: AnimatedSyncShimmerBar(active: _isSyncing && !_isLoading),
+        ),
       ),
-      body: _isLoading
-          ? const Center(
-              child: CircularProgressIndicator(
-                color: EspressoPalette.peachAccent,
-              ),
-            )
-          : IndexedStack(
-              index: _selectedTabIndex,
-              children: [
-                _buildLiveTab(),
-                _buildSportTab(),
-                _buildMetricsTab(),
-                _buildConfigTab(),
-              ],
+      body: AnimatedSwitcher(
+        duration: const Duration(milliseconds: 380),
+        switchInCurve: Curves.easeOutQuart,
+        switchOutCurve: Curves.easeInCubic,
+        transitionBuilder: (child, anim) {
+          return FadeTransition(
+            opacity: anim,
+            child: ScaleTransition(
+              scale: Tween<double>(begin: 0.975, end: 1.0).animate(anim),
+              child: child,
             ),
+          );
+        },
+        child: _isLoading
+            ? const DashboardSkeletonView(key: ValueKey('skeleton'))
+            : _SmoothIndexedStack(
+                key: const ValueKey('tabs_loaded'),
+                index: _selectedTabIndex,
+                children: [
+                  _buildLiveTab(),
+                  _buildSportTab(),
+                  _buildAssistantTab(),
+                  _buildMetricsTab(),
+                  _buildConfigTab(),
+                ],
+              ),
+      ),
       bottomNavigationBar: NavigationBar(
         selectedIndex: _selectedTabIndex,
-        backgroundColor: EspressoPalette.cardEspresso,
-        indicatorColor: EspressoPalette.cardBrown,
+        backgroundColor: p.cardPrimary,
+        indicatorColor: p.cardHero,
         surfaceTintColor: Colors.transparent,
         labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
-        onDestinationSelected: (index) =>
-            setState(() => _selectedTabIndex = index),
-        destinations: const [
+        animationDuration: const Duration(milliseconds: 380),
+        onDestinationSelected: (index) {
+          if (index != _selectedTabIndex) {
+            HapticFeedback.selectionClick();
+            setState(() => _selectedTabIndex = index);
+          }
+        },
+        destinations: [
           NavigationDestination(
-            icon: Icon(Icons.sensors_outlined, color: EspressoPalette.sandAccent),
-            selectedIcon:
-                Icon(Icons.sensors_rounded, color: EspressoPalette.peachAccent),
+            icon: Icon(Icons.sensors_outlined, color: p.textSecondary),
+            selectedIcon: Icon(Icons.sensors_rounded, color: p.accent),
             label: 'Live',
           ),
           NavigationDestination(
-            icon: Icon(Icons.fitness_center_outlined,
-                color: EspressoPalette.sandAccent),
-            selectedIcon: Icon(Icons.fitness_center_rounded,
-                color: EspressoPalette.peachAccent),
+            icon: Icon(Icons.fitness_center_outlined, color: p.textSecondary),
+            selectedIcon: Icon(Icons.fitness_center_rounded, color: p.accent),
             label: 'Desporto',
           ),
           NavigationDestination(
-            icon: Icon(Icons.analytics_outlined,
-                color: EspressoPalette.sandAccent),
-            selectedIcon: Icon(Icons.analytics_rounded,
-                color: EspressoPalette.peachAccent),
+            icon: Badge(
+              isLabelVisible: _currentDropAssessment.shouldWarn,
+              backgroundColor: p.hypoAlert,
+              child: Icon(Icons.auto_awesome_outlined, color: p.textSecondary),
+            ),
+            selectedIcon: Badge(
+              isLabelVisible: _currentDropAssessment.shouldWarn,
+              backgroundColor: p.hypoAlert,
+              child: Icon(Icons.auto_awesome_rounded, color: p.accent),
+            ),
+            label: 'Assistente',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.analytics_outlined, color: p.textSecondary),
+            selectedIcon: Icon(Icons.analytics_rounded, color: p.accent),
             label: 'Métricas',
           ),
           NavigationDestination(
-            icon: Icon(Icons.tune_outlined, color: EspressoPalette.sandAccent),
-            selectedIcon:
-                Icon(Icons.tune_rounded, color: EspressoPalette.peachAccent),
+            icon: Icon(Icons.tune_outlined, color: p.textSecondary),
+            selectedIcon: Icon(Icons.tune_rounded, color: p.accent),
             label: 'Config',
+          ),
+        ],
+      ),
+    ),
+    );
+  }
+
+  // =========================================================================
+  // TAB 1: LIVE (Refined Medical Hierarchy & 120Hz Motion)
+  // =========================================================================
+
+  Widget _buildLiveTab() {
+    final p = AppPalette.of(context);
+    final sportEval = _currentSportEval;
+    final pred30 = _currentPrediction30m;
+
+    return RefreshIndicator(
+      color: p.accent,
+      backgroundColor: p.cardHero,
+      onRefresh: _forceSyncAll,
+      child: ValueListenableBuilder<DateTime>(
+        valueListenable: _clockTick,
+        builder: (context, now, _) {
+          final tir24 = TimeInRangeService.computeWindowMetrics(
+            readings: _telemetry.sgHistory,
+            period: TirPeriod.h24,
+            range: _targetRange,
+            asOf: now,
+          );
+          final streak = TimeInRangeService.computeInRangeStreak(
+            readings: _telemetry.sgHistory,
+            range: _targetRange,
+            asOf: now,
+          );
+
+          return ListView(
+            physics: const AlwaysScrollableScrollPhysics(),
+            padding: const EdgeInsets.fromLTRB(16, 10, 16, 32),
+            children: [
+              if (_careLinkStatus == CareLinkSessionStatus.reauthRequired) ...[
+                AnimatedSectionEntrance(
+                  delayMs: 0,
+                  child: _buildActionableAlertBanner(
+                    text: 'Sessão CareLink expirada — necessária nova autenticação.',
+                    actionLabel: 'Renovar',
+                    onTap: () => showCareLinkSourceSheet(
+                      context: context,
+                      careLinkService: _careLinkService,
+                      notificationService: _notificationService,
+                      onUpdated: _forceSyncAll,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 14),
+              ],
+
+              // Avisos de sensor ativos ("Atualizar sensor", "Mudar sensor", etc.)
+              if (_telemetry.sensorAlerts.isNotEmpty) ...[
+                for (int i = 0; i < _telemetry.sensorAlerts.length; i++) ...[
+                  AnimatedSectionEntrance(
+                    delayMs: i * 45,
+                    child: _buildSensorAlertCard(_telemetry.sensorAlerts[i]),
+                  ),
+                  const SizedBox(height: 12),
+                ],
+              ],
+
+              // 1. Glicose Atual + Seta + Idade + Nota subtil de previsão
+              AnimatedSectionEntrance(
+                delayMs: 25,
+                child: _buildCurrentGlucoseHeroCard(now, pred30),
+              ),
+              const SizedBox(height: 16),
+
+              // 2. Gráfico de Glicose (120Hz draw reveal, gap-aware + eventos)
+              AnimatedSectionEntrance(
+                delayMs: 75,
+                child: GlucoseChartCard(
+                  sgHistory: _telemetry.sgHistory,
+                  mealMarkers: _telemetry.mealMarkers,
+                  bolusMarkers: _telemetry.bolusMarkers,
+                  bgMarkers: _telemetry.bgMarkers,
+                  chartHours: _chartHours,
+                  targetRange: _targetRange,
+                  asOf: now,
+                  onHoursChanged: (h) {
+                    if (_chartHours != h) {
+                      setState(() => _chartHours = h);
+                    }
+                  },
+                ),
+              ),
+              const SizedBox(height: 16),
+
+              // 3. Previsão 30 minutos consolidada com aviso proativo de descida & HC
+              AnimatedSectionEntrance(
+                delayMs: 120,
+                child: _buildPredictionCard(
+                  now,
+                  pred30,
+                  _currentDropAssessment,
+                ),
+              ),
+              const SizedBox(height: 16),
+
+              // 4. Registos recentes: Medidor (GS), Hidratos e Bólus
+              AnimatedSectionEntrance(
+                delayMs: 160,
+                child: _buildRecentPumpEventsCard(now),
+              ),
+              const SizedBox(height: 16),
+
+              // 5. Tempo no Alvo + Cronómetro contínuo
+              AnimatedSectionEntrance(
+                delayMs: 195,
+                child: _buildLiveTirCard(tir24, streak),
+              ),
+              const SizedBox(height: 16),
+
+              // 6. Contexto de desporto apenas quando ativo ou em recuperação
+              if (sportEval.isExerciseActiveOrRecovery) ...[
+                AnimatedSectionEntrance(
+                  delayMs: 225,
+                  child: _buildActiveSportBanner(sportEval),
+                ),
+                const SizedBox(height: 16),
+              ],
+
+              // 7. Informações adicionais (IOB, Reservatório, Sensor, Bateria)
+              AnimatedSectionEntrance(
+                delayMs: 245,
+                child: _buildAdditionalInfoCard(now),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildSensorAlertCard(SensorAlert alert) {
+    final p = AppPalette.of(context);
+    final tt = Theme.of(context).textTheme;
+
+    final Color bg;
+    final Color border;
+    final Color accent;
+    final Color textColor;
+    final IconData icon;
+
+    switch (alert.severity) {
+      case SensorAlertSeverity.critical:
+        bg = p.hypoSurface;
+        border = p.hypoAlert.withValues(alpha: 0.45);
+        accent = p.hypoAlert;
+        textColor = p.hypoText;
+        icon = Icons.sensors_off_rounded;
+        break;
+      case SensorAlertSeverity.warning:
+        bg = p.hyperSurface;
+        border = p.hyperAlert.withValues(alpha: 0.45);
+        accent = p.hyperAlert;
+        textColor = p.hyperText;
+        icon = Icons.sync_problem_rounded;
+        break;
+      case SensorAlertSeverity.info:
+        bg = p.cardHero;
+        border = p.accent.withValues(alpha: 0.35);
+        accent = p.accent;
+        textColor = p.textPrimary;
+        icon = Icons.info_outline_rounded;
+        break;
+    }
+
+    return TactileCard(
+      color: bg,
+      borderColor: border,
+      glowColor: accent,
+      borderRadius: 22,
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Container(
+            padding: const EdgeInsets.all(9),
+            decoration: BoxDecoration(
+              color: accent.withValues(alpha: 0.16),
+              borderRadius: BorderRadius.circular(14),
+            ),
+            child: Icon(icon, color: accent, size: 20),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        alert.titlePt,
+                        style: tt.titleMedium!.copyWith(
+                          color: accent,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                    if (alert.timestamp != null)
+                      Text(
+                        DateFormat('HH:mm').format(alert.timestamp!.toLocal()),
+                        style: tt.labelSmall!.copyWith(
+                          color: textColor.withValues(alpha: 0.78),
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                  ],
+                ),
+                if (alert.messagePt.isNotEmpty) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    alert.messagePt,
+                    style: tt.bodySmall!.copyWith(color: textColor),
+                  ),
+                ],
+              ],
+            ),
           ),
         ],
       ),
     );
   }
 
-  // =========================================================================
-  // TAB 1: LIVE (Minimalist 5-step hierarchy)
-  // =========================================================================
+  Widget _buildRecentPumpEventsCard(DateTime now) {
+    final p = AppPalette.of(context);
+    final tt = Theme.of(context).textTheme;
+    final bool isDark = p.brightness == Brightness.dark;
+    final Color bgMeterColor =
+        isDark ? const Color(0xFF56D8E6) : const Color(0xFF007A87);
+    final Color bolusColor =
+        isDark ? const Color(0xFFB39DDB) : const Color(0xFF5E35B1);
 
-  Widget _buildLiveTab() {
-    final now = DateTime.now();
-    final tir24 = TimeInRangeService.computeWindowMetrics(
-      readings: _telemetry.sgHistory,
-      period: TirPeriod.h24,
-      range: _targetRange,
-      asOf: now,
-    );
-    final streak = TimeInRangeService.computeInRangeStreak(
-      readings: _telemetry.sgHistory,
-      range: _targetRange,
-      asOf: now,
-    );
-    final sportEval = _currentSportEval;
-    final pred30 = _currentPrediction30m;
+    final recentBoluses =
+        _telemetry.bolusesInWindow(const Duration(hours: 24), now: now);
+    final recentMeals =
+        _telemetry.mealsInWindow(const Duration(hours: 24), now: now);
+    final recentBgs =
+        _telemetry.bgReadingsInWindow(const Duration(hours: 24), now: now);
 
-    return RefreshIndicator(
-      color: EspressoPalette.peachAccent,
-      backgroundColor: EspressoPalette.cardBrown,
-      onRefresh: _forceSyncAll,
-      child: ListView(
-        physics: const AlwaysScrollableScrollPhysics(),
-        padding: const EdgeInsets.fromLTRB(16, 8, 16, 28),
+    final latestBolus = recentBoluses.isNotEmpty ? recentBoluses.first : null;
+    final latestMeal = recentMeals.isNotEmpty ? recentMeals.first : null;
+    final latestBg = recentBgs.isNotEmpty ? recentBgs.first : null;
+
+    final totalBolus24h = recentBoluses.fold<double>(
+      0.0,
+      (sum, b) => sum + b.insulinUnits,
+    );
+    final totalCarbs24h = recentMeals.fold<double>(
+      0.0,
+      (sum, m) => sum + m.carbsGrams,
+    );
+
+    return TactileCard(
+      onTap: () {
+        HapticFeedback.selectionClick();
+        setState(() => _selectedTabIndex = 3);
+      },
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          if (_careLinkStatus == CareLinkSessionStatus.reauthRequired) ...[
-            _buildActionableAlertBanner(
-              text: 'Sessão CareLink expirada — necessária nova autenticação.',
-              actionLabel: 'Renovar',
-              onTap: () => showCareLinkSourceSheet(
-                context: context,
-                careLinkService: _careLinkService,
-                notificationService: _notificationService,
-                onUpdated: _forceSyncAll,
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  'Registos da bomba (24h)',
+                  style: tt.titleMedium,
+                ),
               ),
+              Text(
+                'Ver detalhes',
+                style: tt.labelSmall!.copyWith(
+                  color: p.accent,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(width: 2),
+              Icon(Icons.chevron_right_rounded, size: 18, color: p.accent),
+            ],
+          ),
+          const SizedBox(height: 14),
+          Row(
+            children: [
+              Expanded(
+                child: _buildEventPillTile(
+                  icon: Icons.vaccines_rounded,
+                  tint: bolusColor,
+                  label: 'Último bólus',
+                  value: latestBolus != null
+                      ? '${_formatPtNumber(latestBolus.insulinUnits, 2)} U'
+                      : '--',
+                  subtitle: latestBolus != null
+                      ? '${DateFormat('HH:mm').format(latestBolus.timestamp.toLocal())} · ${_formatPtNumber(totalBolus24h, 1)}U/24h'
+                      : 'Sem bólus 24h',
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: _buildEventPillTile(
+                  icon: Icons.restaurant_rounded,
+                  tint: p.accent,
+                  label: 'Hidratos',
+                  value: latestMeal != null
+                      ? '${latestMeal.carbsGrams.round()} g'
+                      : '--',
+                  subtitle: latestMeal != null
+                      ? '${latestMeal.displayTime ?? DateFormat('HH:mm').format(latestMeal.timestamp.toLocal())} · ${totalCarbs24h.round()}g/24h'
+                      : 'Sem refeições 24h',
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          _buildEventPillTile(
+            icon: Icons.bloodtype_rounded,
+            tint: bgMeterColor,
+            label: 'Medição manual (Medidor / GS)',
+            value: latestBg != null ? '${latestBg.bgValue} mg/dL' : '--',
+            subtitle: latestBg != null
+                ? '${latestBg.isCalibration ? "Calibração" : "Glicemia capilar"} às ${DateFormat('HH:mm').format(latestBg.timestamp.toLocal())}${recentBgs.length > 1 ? " · ${recentBgs.length} registos (24h)" : ""}'
+                : 'Nenhuma medição capilar registada nas últimas 24h',
+            fullWidth: true,
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildEventPillTile({
+    required IconData icon,
+    required Color tint,
+    required String label,
+    required String value,
+    required String subtitle,
+    bool fullWidth = false,
+  }) {
+    final p = AppPalette.of(context);
+    final tt = Theme.of(context).textTheme;
+
+    return Container(
+      width: fullWidth ? double.infinity : null,
+      padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 12),
+      decoration: BoxDecoration(
+        color: p.cardSubtle,
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: p.borderSubtle),
+      ),
+      child: Row(
+        children: [
+          Container(
+            padding: const EdgeInsets.all(8),
+            decoration: BoxDecoration(
+              color: tint.withValues(alpha: 0.14),
+              borderRadius: BorderRadius.circular(12),
             ),
-            const SizedBox(height: 12),
-          ],
-
-          // 1. Glicose Atual
-          _buildCurrentGlucoseHeroCard(now),
-          const SizedBox(height: 14),
-
-          // 2. Gráfico
-          _buildGlucoseChartCard(now),
-          const SizedBox(height: 14),
-
-          // 3. Previsão a 30 minutos
-          _buildPredictionCard(pred30),
-          const SizedBox(height: 14),
-
-          // 4. Tempo no Alvo + Cronómetro contínuo
-          _buildLiveTirCard(tir24, streak),
-          const SizedBox(height: 14),
-
-          // Optional contextual sport pill ONLY when active or recovery
-          if (sportEval.isExerciseActiveOrRecovery) ...[
-            _buildActiveSportBanner(sportEval),
-            const SizedBox(height: 14),
-          ],
-
-          // 5. Informações adicionais simplificadas
-          _buildAdditionalInfoCard(now),
+            child: Icon(icon, color: tint, size: 17),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  label,
+                  style: tt.labelSmall,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  value,
+                  style: tt.titleMedium!.copyWith(
+                    fontSize: 15.5,
+                    color: value == '--' ? p.textSecondary : p.textPrimary,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  subtitle,
+                  style: tt.labelSmall!.copyWith(
+                    fontSize: 10.5,
+                    color: p.textMuted,
+                  ),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ],
+            ),
+          ),
         ],
       ),
     );
@@ -719,26 +1635,27 @@ class _DashboardScreenState extends State<DashboardScreen>
     required String actionLabel,
     required VoidCallback onTap,
   }) {
-    return Container(
+    final p = AppPalette.of(context);
+    final tt = Theme.of(context).textTheme;
+
+    return TactileCard(
+      color: p.hypoSurface,
+      borderColor: p.hypoAlert.withValues(alpha: 0.35),
+      borderRadius: 22,
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-      decoration: BoxDecoration(
-        color: const Color(0xFF3E1E19),
-        borderRadius: BorderRadius.circular(22),
-      ),
       child: Row(
         children: [
-          const Icon(
+          Icon(
             Icons.lock_reset_rounded,
-            color: Color(0xFFFFB4AB),
+            color: p.hypoAlert,
             size: 20,
           ),
           const SizedBox(width: 12),
           Expanded(
             child: Text(
               text,
-              style: const TextStyle(
-                color: Color(0xFFFFDAD6),
-                fontSize: 12.5,
+              style: tt.bodySmall!.copyWith(
+                color: p.hypoText,
                 fontWeight: FontWeight.w500,
               ),
             ),
@@ -747,10 +1664,7 @@ class _DashboardScreenState extends State<DashboardScreen>
             onPressed: onTap,
             child: Text(
               actionLabel,
-              style: const TextStyle(
-                color: EspressoPalette.peachAccent,
-                fontWeight: FontWeight.w700,
-              ),
+              style: tt.labelLarge!.copyWith(color: p.accent),
             ),
           ),
         ],
@@ -758,72 +1672,125 @@ class _DashboardScreenState extends State<DashboardScreen>
     );
   }
 
-  Widget _buildCurrentGlucoseHeroCard(DateTime now) {
+  Widget _buildCurrentGlucoseHeroCard(
+    DateTime now,
+    GlucosePredictionResult pred30,
+  ) {
+    final p = AppPalette.of(context);
+    final tt = Theme.of(context).textTheme;
+
     final hasSg = _telemetry.sgValue != null;
+    final hasSensorFault = _telemetry.hasActiveSensorFault;
+    final primaryAlert = _telemetry.primarySensorAlert;
     final stale = _telemetry.isReadingStaleAt(now);
     final ageLabel = _telemetry.timeSinceReadingLabelAt(now);
-    final sgColor = !hasSg
-        ? EspressoPalette.sandAccent
-        : (stale
-            ? EspressoPalette.sandAccent
-            : (_telemetry.sgValue! < _targetRange.lowMgDl
-                ? const Color(0xFFFFB4AB)
-                : (_telemetry.sgValue! > _targetRange.highMgDl
-                    ? EspressoPalette.peachAccent
-                    : Colors.white)));
 
-    return Container(
+    final Color sgColor = hasSensorFault && !hasSg
+        ? p.hyperAlert
+        : (!hasSg || stale
+            ? p.textSecondary
+            : (_telemetry.sgValue! < _targetRange.lowMgDl
+                ? p.hypoAlert
+                : (_telemetry.sgValue! > _targetRange.highMgDl
+                    ? p.hyperAlert
+                    : p.textPrimary)));
+
+    final Color? cardGlow = !hasSg
+        ? (hasSensorFault ? p.hyperAlert : null)
+        : (stale
+            ? null
+            : (_telemetry.sgValue! < _targetRange.lowMgDl
+                ? p.hypoAlert
+                : (_telemetry.sgValue! > _targetRange.highMgDl
+                    ? p.hyperAlert
+                    : p.accent)));
+
+    final String stateLabel = hasSensorFault && !hasSg
+        ? (primaryAlert?.titlePt ?? 'Aviso do sensor')
+        : (hasSg ? _telemetry.glycemicStatePt(_targetRange) : 'Sem leitura');
+
+    final bool showHeroInlinePred = hasSg &&
+        !stale &&
+        !hasSensorFault &&
+        pred30.hasNumericEstimate &&
+        pred30.confidence != PredictionConfidence.low;
+
+    return TactileCard(
+      color: p.cardHero,
+      glowColor: cardGlow,
+      borderRadius: 28,
       padding: const EdgeInsets.all(22),
-      decoration: BoxDecoration(
-        color: EspressoPalette.cardBrown,
-        borderRadius: BorderRadius.circular(28),
-      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          // Top status & freshness pills
           Row(
             children: [
-              Expanded(
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                decoration: BoxDecoration(
+                  color: (stale && hasSg) || (hasSensorFault && !hasSg)
+                      ? p.hypoSurface
+                      : p.cardSubtle.withValues(alpha: 0.72),
+                  borderRadius: BorderRadius.circular(12),
+                ),
                 child: Text(
-                  hasSg ? _telemetry.glycemicStatePt(_targetRange) : 'Sem leitura',
-                  style: TextStyle(
-                    fontSize: 13.5,
-                    fontWeight: FontWeight.w700,
-                    color: stale && hasSg
-                        ? const Color(0xFFFFB4AB)
-                        : EspressoPalette.peachAccent,
+                  stateLabel,
+                  style: tt.labelMedium!.copyWith(
+                    color: (stale && hasSg) || (hasSensorFault && !hasSg)
+                        ? p.hypoAlert
+                        : (_telemetry.sgValue != null &&
+                                _telemetry.sgValue! < _targetRange.lowMgDl
+                            ? p.hypoAlert
+                            : p.accent),
+                    fontWeight: FontWeight.w600,
                   ),
                 ),
               ),
+              const Spacer(),
               Container(
                 padding:
                     const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                 decoration: BoxDecoration(
                   color: stale && hasSg
-                      ? const Color(0xFF3E1E19)
-                      : EspressoPalette.cardEspresso.withValues(alpha: 0.65),
-                  borderRadius: BorderRadius.circular(14),
+                      ? p.hypoSurface
+                      : p.cardSubtle.withValues(alpha: 0.65),
+                  borderRadius: BorderRadius.circular(12),
                 ),
-                child: Text(
-                  hasSg
-                      ? (stale ? '$ageLabel · antiga' : ageLabel)
-                      : _telemetry.dataSource,
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    fontWeight: FontWeight.w600,
-                    color: stale && hasSg
-                        ? const Color(0xFFFFDAD6)
-                        : EspressoPalette.sandAccent,
-                  ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    LivePulseIndicator(
+                      color: !hasSg
+                          ? (hasSensorFault ? p.hyperAlert : p.textMuted)
+                          : (stale ? p.hypoAlert : p.okGreen),
+                      pulse: hasSg && !stale && !hasSensorFault,
+                      size: 6.5,
+                    ),
+                    const SizedBox(width: 5),
+                    Text(
+                      hasSg
+                          ? (stale ? '$ageLabel · antiga' : ageLabel)
+                          : _telemetry.dataSource,
+                      style: tt.labelSmall!.copyWith(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                        color: stale && hasSg ? p.hypoText : p.textSecondary,
+                      ),
+                    ),
+                  ],
                 ),
               ),
             ],
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 16),
+
+          // Primary Glucose Value + Animated Trend Arrow Badge
           Row(
             crossAxisAlignment: CrossAxisAlignment.center,
             children: [
-              Flexible(
+              Expanded(
                 child: FittedBox(
                   fit: BoxFit.scaleDown,
                   alignment: Alignment.centerLeft,
@@ -831,328 +1798,305 @@ class _DashboardScreenState extends State<DashboardScreen>
                     crossAxisAlignment: CrossAxisAlignment.baseline,
                     textBaseline: TextBaseline.alphabetic,
                     children: [
-                      Text(
-                        hasSg ? '${_telemetry.sgValue}' : '--',
-                        style: TextStyle(
-                          fontSize: 56,
-                          height: 1.0,
-                          fontWeight: FontWeight.w800,
-                          color: sgColor,
-                          letterSpacing: -1.5,
-                        ),
+                      AnimatedMetricNumber(
+                        value: hasSg ? _telemetry.sgValue!.toDouble() : null,
+                        decimals: 0,
+                        placeholder: '--',
+                        duration: const Duration(milliseconds: 520),
+                        style: tt.displayLarge!.copyWith(color: sgColor),
                       ),
                       const SizedBox(width: 8),
-                      const Text(
-                        'mg/dL',
-                        style: TextStyle(
-                          fontSize: 18,
-                          fontWeight: FontWeight.w500,
-                          color: EspressoPalette.creamText,
-                        ),
-                      ),
-                      const SizedBox(width: 12),
                       Text(
-                        hasSg ? _telemetry.trendArrow : '',
-                        style: const TextStyle(
-                          fontSize: 30,
-                          fontWeight: FontWeight.w700,
-                          color: EspressoPalette.peachAccent,
+                        'mg/dL',
+                        style: tt.titleMedium!.copyWith(
+                          color: p.textSecondary,
+                          fontWeight: FontWeight.w500,
                         ),
                       ),
                     ],
                   ),
                 ),
               ),
+              if (hasSg) ...[
+                const SizedBox(width: 12),
+                AnimatedTrendBadge(
+                  arrow: _telemetry.trendArrow,
+                  trendCode: _telemetry.sgTrend,
+                  tintColor: sgColor == p.textPrimary ? p.accent : sgColor,
+                ),
+              ],
             ],
           ),
-          const SizedBox(height: 8),
-          Text(
-            hasSg
-                ? '${_telemetry.trendDescriptionPt()} • ${_telemetry.dataSource}'
-                : 'A aguardar leitura real via CareLink ou MiniMed Mobile',
-            style: const TextStyle(
-              fontSize: 13,
-              color: EspressoPalette.sandAccent,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
+          const SizedBox(height: 12),
 
-  Widget _buildGlucoseChartCard(DateTime now) {
-    final cutoff = now.subtract(Duration(hours: _chartHours));
-    final readings = _telemetry.sgHistory
-        .where((r) => !r.timestamp.isBefore(cutoff) && !r.timestamp.isAfter(now))
-        .toList()
-      ..sort((a, b) => a.timestamp.compareTo(b.timestamp));
-
-    final double maxX = _chartHours.toDouble();
-    final spots = readings.map((r) {
-      final hoursFromStart =
-          r.timestamp.difference(cutoff).inSeconds / 3600.0;
-      return FlSpot(
-        hoursFromStart.clamp(0.0, maxX),
-        r.sg.toDouble().clamp(40.0, 320.0),
-      );
-    }).toList();
-
-    final mealVerticalLines = _telemetry.mealMarkers
-        .where((m) => !m.timestamp.isBefore(cutoff) && !m.timestamp.isAfter(now))
-        .map((m) {
-      final x =
-          (m.timestamp.difference(cutoff).inSeconds / 3600.0).clamp(0.0, maxX);
-      return VerticalLine(
-        x: x,
-        color: EspressoPalette.peachAccent.withValues(alpha: 0.55),
-        strokeWidth: 1.2,
-        dashArray: [4, 4],
-        label: VerticalLineLabel(
-          show: true,
-          alignment: Alignment.topRight,
-          style: const TextStyle(
-            color: EspressoPalette.peachAccent,
-            fontSize: 10,
-            fontWeight: FontWeight.w600,
-          ),
-          labelResolver: (_) => '${m.carbsGrams.round()}g',
-        ),
-      );
-    }).toList();
-
-    return Container(
-      padding: const EdgeInsets.fromLTRB(18, 18, 18, 16),
-      decoration: BoxDecoration(
-        color: EspressoPalette.cardEspresso,
-        borderRadius: BorderRadius.circular(28),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
+          // Subtitle + non-competing subtle 30m pill
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              const Expanded(
-                child: Text(
-                  'Curva de glicose',
-                  style: TextStyle(
-                    fontSize: 14.5,
-                    fontWeight: FontWeight.w700,
-                    color: EspressoPalette.creamText,
-                  ),
-                ),
+              Text(
+                hasSensorFault && !hasSg
+                    ? (primaryAlert?.messagePt ??
+                        'Sensor temporariamente indisponível — média protegida.')
+                    : (hasSg
+                        ? '${_telemetry.trendDescriptionPt()} · ${_telemetry.dataSource}'
+                        : 'A aguardar leitura real via CareLink ou MiniMed Mobile'),
+                style: tt.bodyMedium,
               ),
-              Wrap(
-                spacing: 6,
-                children: [6, 12, 24].map((h) {
-                  final active = _chartHours == h;
-                  return ChoiceChip(
-                    label: Text('${h}h'),
-                    selected: active,
-                    visualDensity: VisualDensity.compact,
-                    labelStyle: TextStyle(
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w700,
-                      color: active
-                          ? EspressoPalette.darkPillText
-                          : EspressoPalette.sandAccent,
-                    ),
-                    selectedColor: EspressoPalette.peachAccent,
-                    backgroundColor: EspressoPalette.background,
-                    side: BorderSide.none,
-                    onSelected: (_) => setState(() => _chartHours = h),
-                  );
-                }).toList(),
-              ),
-            ],
-          ),
-          const SizedBox(height: 14),
-          SizedBox(
-            height: 170,
-            child: spots.isEmpty
-                ? const Center(
-                    child: Text(
-                      'Sem leituras neste período.',
-                      style: TextStyle(
-                        color: EspressoPalette.sandAccent,
-                        fontSize: 12.5,
-                      ),
-                    ),
-                  )
-                : LineChart(
-                    LineChartData(
-                      minX: 0,
-                      maxX: maxX,
-                      minY: 40,
-                      maxY: 280,
-                      clipData: const FlClipData.all(),
-                      gridData: const FlGridData(show: false),
-                      borderData: FlBorderData(show: false),
-                      rangeAnnotations: RangeAnnotations(
-                        horizontalRangeAnnotations: [
-                          HorizontalRangeAnnotation(
-                            y1: _targetRange.lowMgDl.toDouble(),
-                            y2: _targetRange.highMgDl.toDouble(),
-                            color: EspressoPalette.batteryFill
-                                .withValues(alpha: 0.22),
-                          ),
-                        ],
-                      ),
-                      extraLinesData: ExtraLinesData(
-                        horizontalLines: [
-                          HorizontalLine(
-                            y: _targetRange.highMgDl.toDouble(),
-                            color: EspressoPalette.sandAccent
-                                .withValues(alpha: 0.4),
-                            strokeWidth: 1,
-                            dashArray: [5, 5],
-                          ),
-                          HorizontalLine(
-                            y: _targetRange.lowMgDl.toDouble(),
-                            color: EspressoPalette.peachAccent
-                                .withValues(alpha: 0.45),
-                            strokeWidth: 1,
-                            dashArray: [5, 5],
-                          ),
-                        ],
-                        verticalLines: mealVerticalLines,
-                      ),
-                      titlesData: FlTitlesData(
-                        topTitles: const AxisTitles(
-                          sideTitles: SideTitles(showTitles: false),
-                        ),
-                        rightTitles: const AxisTitles(
-                          sideTitles: SideTitles(showTitles: false),
-                        ),
-                        leftTitles: AxisTitles(
-                          sideTitles: SideTitles(
-                            showTitles: true,
-                            reservedSize: 32,
-                            interval: 60,
-                            getTitlesWidget: (val, _) => Text(
-                              val.toInt().toString(),
-                              style: const TextStyle(
-                                color: EspressoPalette.sandAccent,
-                                fontSize: 10,
-                              ),
-                            ),
-                          ),
-                        ),
-                        bottomTitles: AxisTitles(
-                          sideTitles: SideTitles(
-                            showTitles: true,
-                            interval: (_chartHours / 4).clamp(1.0, 6.0),
-                            getTitlesWidget: (val, _) {
-                              final t = cutoff.add(
-                                Duration(minutes: (val * 60).round()),
-                              );
-                              return Padding(
-                                padding: const EdgeInsets.only(top: 6),
-                                child: Text(
-                                  DateFormat('HH:mm').format(t),
-                                  style: const TextStyle(
-                                    color: EspressoPalette.sandAccent,
-                                    fontSize: 10,
-                                  ),
-                                ),
-                              );
-                            },
-                          ),
-                        ),
-                      ),
-                      lineBarsData: [
-                        LineChartBarData(
-                          spots: spots,
-                          isCurved: spots.length > 2,
-                          curveSmoothness: 0.22,
-                          preventCurveOverShooting: true,
-                          color: EspressoPalette.chartLine,
-                          barWidth: 2.6,
-                          dotData: FlDotData(show: spots.length < 15),
-                          belowBarData: BarAreaData(
-                            show: true,
-                            gradient: const LinearGradient(
-                              colors: [
-                                EspressoPalette.chartFillTop,
-                                EspressoPalette.chartFillBottom,
-                              ],
-                              begin: Alignment.topCenter,
-                              end: Alignment.bottomCenter,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildPredictionCard(GlucosePredictionResult pred) {
-    return Container(
-      padding: const EdgeInsets.all(20),
-      decoration: BoxDecoration(
-        color: EspressoPalette.cardEspresso,
-        borderRadius: BorderRadius.circular(28),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              const Expanded(
-                child: Text(
-                  'Daqui a 30 minutos',
-                  style: TextStyle(
-                    fontSize: 14.5,
-                    fontWeight: FontWeight.w700,
-                    color: EspressoPalette.peachAccent,
-                  ),
-                ),
-              ),
-              if (pred.confidence != null)
+              if (showHeroInlinePred)
                 Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 9,
+                    vertical: 3,
+                  ),
                   decoration: BoxDecoration(
-                    color: EspressoPalette.cardBrown,
-                    borderRadius: BorderRadius.circular(14),
+                    color: p.cardSubtle.withValues(alpha: 0.72),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: p.borderSubtle),
+                  ),
+                  child: Text(
+                    '30 min: ~${pred30.estimatedSg30m} mg/dL',
+                    style: tt.labelSmall!.copyWith(
+                      color: p.accent,
+                      fontWeight: FontWeight.w600,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  String? _activePriorityAlertText(DateTime now) {
+    final primaryAlert = _telemetry.primarySensorAlert;
+    if (primaryAlert != null && primaryAlert.invalidatesCurrentSg) {
+      return '⚠️ ${primaryAlert.titlePt}';
+    }
+    final sg = _telemetry.sgValue;
+    if (sg == null) return null;
+    if (_telemetry.isReadingStaleAt(now)) {
+      return '⚠️ Leitura desatualizada (${_telemetry.timeSinceReadingLabelAt(now)})';
+    }
+    if (sg < 54) {
+      return '⚠️ Alerta crítico: hipoglicemia grave';
+    }
+    if (sg < _targetRange.lowMgDl) {
+      return '⚠️ Atenção: glicose abaixo do alvo';
+    }
+    if (_telemetry.sgTrend == 'DOWN_DOUBLE' ||
+        _telemetry.sgTrend == 'DOUBLE_DOWN') {
+      return '⚠️ Atenção: glicose a descer rapidamente';
+    }
+    if (sg > 250) {
+      return '⚠️ Atenção: glicose muito elevada';
+    }
+    if (_telemetry.sgTrend == 'UP_DOUBLE' || _telemetry.sgTrend == 'DOUBLE_UP') {
+      return '⚠️ Atenção: glicose a subir rapidamente';
+    }
+    return null;
+  }
+
+  Widget _buildPredictionCard(
+    DateTime now,
+    GlucosePredictionResult pred,
+    ProactiveDropAssessment dropAssessment,
+  ) {
+    final p = AppPalette.of(context);
+    final tt = Theme.of(context).textTheme;
+    final activeAlert = _activePriorityAlertText(now);
+    final isAlertShown = activeAlert != null;
+    final hasDropAdvice = dropAssessment.isNotable;
+    final isUrgent = isAlertShown || dropAssessment.shouldWarn;
+    final isEmergency = EmergencyAlertService.isEmergencyCondition(
+      telemetry: _telemetry,
+      prediction30m: pred,
+      config: _emergencyConfig,
+      asOf: now,
+    );
+
+    final Color cardBg = isUrgent
+        ? p.hypoSurface
+        : (hasDropAdvice ? p.hyperSurface : p.cardPrimary);
+    final Color accentColor = isUrgent
+        ? p.hypoAlert
+        : (hasDropAdvice ? p.hyperAlert : p.accent);
+    final Color bodyFg = isUrgent
+        ? p.hypoText
+        : (hasDropAdvice ? p.hyperText : p.textPrimary);
+
+    final String headline = isAlertShown
+        ? activeAlert
+        : (pred.hasNumericEstimate
+            ? '~ ${pred.estimatedSg30m} mg/dL'
+            : (pred.isAvailable
+                ? 'Tendência ${pred.direction.phrasePt}'
+                : 'Previsão indisponível'));
+
+    final String subline = isAlertShown
+        ? (pred.hasNumericEstimate
+            ? 'Previsão 30 min: ~${pred.estimatedSg30m} mg/dL (${pred.lowerBoundSg30m}–${pred.upperBoundSg30m}) · ${pred.direction.phrasePt}'
+            : 'Alerta prioritário baseado na leitura atual medida pela bomba.')
+        : pred.hasNumericEstimate
+            ? 'Intervalo estimado: ${pred.lowerBoundSg30m}–${pred.upperBoundSg30m} mg/dL (${pred.direction.phrasePt})'
+            : pred.reason;
+
+    final List<String> pills = <String>[
+      ...dropAssessment.activeConditionsPt,
+      for (final f in pred.contextFactors)
+        if (!dropAssessment.activeConditionsPt.any(
+          (c) => c.toLowerCase().contains(f.toLowerCase()),
+        ))
+          f,
+    ];
+
+    return TactileCard(
+      color: cardBg,
+      borderColor: (isUrgent || hasDropAdvice)
+          ? accentColor.withValues(alpha: 0.45)
+          : p.borderSubtle,
+      glowColor: (isUrgent || hasDropAdvice) ? accentColor : null,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  isAlertShown
+                      ? 'Previsão 30 min · Alerta prioritário'
+                      : (hasDropAdvice
+                          ? 'Daqui a 30 min · Assistente de descida'
+                          : 'Daqui a 30 min'),
+                  style: tt.titleMedium!.copyWith(
+                    color: accentColor,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              if (!isAlertShown && pred.confidence != null)
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 4,
+                  ),
+                  decoration: BoxDecoration(
+                    color: (hasDropAdvice
+                            ? accentColor.withValues(alpha: 0.14)
+                            : p.cardSubtle),
+                    borderRadius: BorderRadius.circular(12),
                   ),
                   child: Text(
                     pred.confidence!.labelPt,
-                    style: const TextStyle(
-                      fontSize: 11,
+                    style: tt.labelSmall!.copyWith(
+                      color: bodyFg,
                       fontWeight: FontWeight.w600,
-                      color: EspressoPalette.creamText,
                     ),
                   ),
                 ),
             ],
           ),
           const SizedBox(height: 10),
-          Text(
-            pred.trendHeadlinePt,
-            style: const TextStyle(
-              fontSize: 20,
-              fontWeight: FontWeight.w700,
-              color: Colors.white,
+          AnimatedSwitcher(
+            duration: const Duration(milliseconds: 280),
+            switchInCurve: Curves.easeOutCubic,
+            child: Align(
+              key: ValueKey(headline),
+              alignment: Alignment.centerLeft,
+              child: Text(
+                headline,
+                style: tt.headlineMedium!.copyWith(
+                  color: bodyFg,
+                ),
+              ),
             ),
           ),
           const SizedBox(height: 6),
           Text(
-            pred.numericRangeLabelPt,
-            style: const TextStyle(
-              fontSize: 13,
-              color: EspressoPalette.sandAccent,
+            subline,
+            style: tt.bodyMedium!.copyWith(
+              color: (isUrgent || hasDropAdvice)
+                  ? bodyFg.withValues(alpha: 0.88)
+                  : null,
             ),
           ),
-          if (pred.contextFactors.isNotEmpty) ...[
-            const SizedBox(height: 10),
+          if (hasDropAdvice) ...[
+            const SizedBox(height: 12),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: accentColor.withValues(alpha: 0.12),
+                borderRadius: BorderRadius.circular(16),
+                border: Border.all(
+                  color: accentColor.withValues(alpha: 0.28),
+                ),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Icon(
+                        dropAssessment.shouldWarn
+                            ? Icons.warning_amber_rounded
+                            : Icons.trending_down_rounded,
+                        color: accentColor,
+                        size: 18,
+                      ),
+                      const SizedBox(width: 7),
+                      Expanded(
+                        child: Text(
+                          dropAssessment.headlinePt,
+                          style: tt.labelLarge!.copyWith(
+                            color: accentColor,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                      if (dropAssessment.suggestedFastCarbsGrams != null)
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 9,
+                            vertical: 4,
+                          ),
+                          decoration: BoxDecoration(
+                            color: accentColor,
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: Text(
+                            dropAssessment.includesSlowCarbFollowUp
+                                ? '~${dropAssessment.suggestedFastCarbsGrams}g HC + lentos'
+                                : '~${dropAssessment.suggestedFastCarbsGrams}g HC rápidos',
+                            style: tt.labelSmall!.copyWith(
+                              color: Colors.white,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    dropAssessment.summaryPt,
+                    style: tt.bodySmall!.copyWith(
+                      color: bodyFg,
+                      height: 1.32,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+          if (pills.isNotEmpty) ...[
+            const SizedBox(height: 12),
             Wrap(
               spacing: 6,
               runSpacing: 6,
-              children: pred.contextFactors
+              children: pills
                   .map(
                     (f) => Container(
                       padding: const EdgeInsets.symmetric(
@@ -1160,19 +2104,70 @@ class _DashboardScreenState extends State<DashboardScreen>
                         vertical: 4,
                       ),
                       decoration: BoxDecoration(
-                        color: EspressoPalette.background,
+                        color: (isUrgent || hasDropAdvice)
+                            ? accentColor.withValues(alpha: 0.14)
+                            : p.cardSubtle,
                         borderRadius: BorderRadius.circular(12),
                       ),
                       child: Text(
                         f,
-                        style: const TextStyle(
-                          fontSize: 11,
-                          color: EspressoPalette.creamText,
+                        style: tt.labelSmall!.copyWith(
+                          color: bodyFg,
+                          fontWeight: (isUrgent || hasDropAdvice)
+                              ? FontWeight.w600
+                              : FontWeight.w500,
                         ),
                       ),
                     ),
                   )
                   .toList(),
+            ),
+          ],
+          if (hasDropAdvice || isEmergency) ...[
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: () {
+                      HapticFeedback.selectionClick();
+                      setState(() => _selectedTabIndex = 2);
+                    },
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: accentColor,
+                      side: BorderSide(
+                        color: accentColor.withValues(alpha: 0.45),
+                      ),
+                      padding: const EdgeInsets.symmetric(vertical: 9),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                    ),
+                    icon: const Icon(Icons.auto_awesome_rounded, size: 16),
+                    label: const Text('Abrir Assistente'),
+                  ),
+                ),
+                if (isEmergency ||
+                    dropAssessment.urgency == DropAlertUrgency.critical) ...[
+                  const SizedBox(width: 8),
+                  FilledButton.icon(
+                    onPressed: _openManualSos,
+                    style: FilledButton.styleFrom(
+                      backgroundColor: p.hypoAlert,
+                      foregroundColor: Colors.white,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 9,
+                      ),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                    ),
+                    icon: const Icon(Icons.emergency_rounded, size: 16),
+                    label: const Text('SOS / 112'),
+                  ),
+                ],
+              ],
             ),
           ],
         ],
@@ -1184,132 +2179,113 @@ class _DashboardScreenState extends State<DashboardScreen>
     TimeInRangeSummary tir24,
     InRangeStreakResult streak,
   ) {
+    final p = AppPalette.of(context);
+    final tt = Theme.of(context).textTheme;
     final pct = tir24.inRangePercent;
-    return Material(
-      color: EspressoPalette.cardEspresso,
-      borderRadius: BorderRadius.circular(28),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(28),
-        onTap: () => setState(() => _selectedTabIndex = 2),
-        child: Padding(
-          padding: const EdgeInsets.all(20),
-          child: Row(
-            children: [
-              TirRingWidget(
-                inRangePercent: pct,
-                belowPercent: tir24.belowRangePercent,
-                abovePercent: tir24.aboveRangePercent,
-                size: 86,
-                strokeWidth: 9,
-              ),
-              const SizedBox(width: 18),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
+
+    return TactileCard(
+      onTap: () => setState(() => _selectedTabIndex = 3),
+      child: Row(
+        children: [
+          TirRingWidget(
+            inRangePercent: pct,
+            belowPercent: tir24.belowRangePercent,
+            abovePercent: tir24.aboveRangePercent,
+            size: 88,
+            strokeWidth: 9,
+          ),
+          const SizedBox(width: 18),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
                   children: [
-                    Text(
-                      pct != null
-                          ? 'Tempo no alvo: ${pct.round()}%'
-                          : 'Tempo no alvo: --%',
-                      style: const TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w700,
-                        color: Colors.white,
-                      ),
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      streak.displayLabelPt,
-                      style: const TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w600,
-                        color: EspressoPalette.peachAccent,
-                      ),
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      tir24.hasSufficientData
-                          ? 'Últimas 24h • Cobertura ${tir24.coveragePercent.round()}%'
-                          : 'Dados insuficientes nas últimas 24h',
-                      style: const TextStyle(
-                        fontSize: 11.5,
-                        color: EspressoPalette.sandAccent,
-                      ),
+                    Text('Tempo no alvo: ', style: tt.titleMedium),
+                    AnimatedMetricNumber(
+                      value: pct,
+                      decimals: 0,
+                      placeholder: '--',
+                      suffix: '%',
+                      style: tt.titleMedium!.copyWith(color: p.accent),
                     ),
                   ],
                 ),
-              ),
-              const Icon(
-                Icons.chevron_right_rounded,
-                color: EspressoPalette.sandAccent,
-              ),
-            ],
+                const SizedBox(height: 5),
+                Text(
+                  streak.displayLabelPt,
+                  style: tt.bodyMedium!.copyWith(
+                    color: p.accent,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  tir24.hasSufficientData
+                      ? 'Últimas 24h · Cobertura ${tir24.coveragePercent.round()}%'
+                      : 'Dados insuficientes nas últimas 24h',
+                  style: tt.bodySmall,
+                ),
+              ],
+            ),
           ),
-        ),
+          Icon(
+            Icons.chevron_right_rounded,
+            color: p.textSecondary,
+          ),
+        ],
       ),
     );
   }
 
   Widget _buildActiveSportBanner(SportEvaluationResult eval) {
+    final p = AppPalette.of(context);
+    final tt = Theme.of(context).textTheme;
     final workout = eval.activeOrRecoveryWorkout;
-    return Material(
-      color: EspressoPalette.cardBrown.withValues(alpha: 0.78),
-      borderRadius: BorderRadius.circular(26),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(26),
-        onTap: () => setState(() => _selectedTabIndex = 1),
-        child: Padding(
-          padding: const EdgeInsets.all(16),
-          child: Row(
-            children: [
-              Container(
-                padding: const EdgeInsets.all(10),
-                decoration: BoxDecoration(
-                  color: EspressoPalette.cardEspresso,
-                  borderRadius: BorderRadius.circular(16),
-                ),
-                child: const Icon(
-                  Icons.directions_run_rounded,
-                  color: EspressoPalette.peachAccent,
-                  size: 20,
-                ),
-              ),
-              const SizedBox(width: 14),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      '${eval.state.labelPt} • ${workout?.displayActivityName ?? "Exercício"}',
-                      style: const TextStyle(
-                        fontSize: 13.5,
-                        fontWeight: FontWeight.w700,
-                        color: EspressoPalette.creamText,
-                      ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      eval.riskLevel.labelPt,
-                      style: const TextStyle(
-                        fontSize: 12,
-                        color: EspressoPalette.peachAccent,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              const Icon(
-                Icons.chevron_right_rounded,
-                color: EspressoPalette.sandAccent,
-              ),
-            ],
+
+    return TactileCard(
+      color: p.cardHero.withValues(alpha: 0.85),
+      padding: const EdgeInsets.all(16),
+      onTap: () => setState(() => _selectedTabIndex = 1),
+      child: Row(
+        children: [
+          Container(
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: p.cardSubtle,
+              borderRadius: BorderRadius.circular(14),
+            ),
+            child: Icon(
+              Icons.directions_run_rounded,
+              color: p.accent,
+              size: 20,
+            ),
           ),
-        ),
+          const SizedBox(width: 14),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '${eval.state.labelPt} · ${workout?.displayActivityName ?? "Exercício"}',
+                  style: tt.labelLarge,
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  eval.riskLevel.labelPt,
+                  style: tt.bodySmall!.copyWith(color: p.accent),
+                ),
+              ],
+            ),
+          ),
+          Icon(Icons.chevron_right_rounded, color: p.textSecondary),
+        ],
       ),
     );
   }
 
   Widget _buildAdditionalInfoCard(DateTime now) {
+    final tt = Theme.of(context).textTheme;
     final iobStr = _telemetry.activeInsulin != null
         ? '${_formatPtNumber(_telemetry.activeInsulin!, 2)} U'
         : '--';
@@ -1322,63 +2298,61 @@ class _DashboardScreenState extends State<DashboardScreen>
     final remCarbs = _telemetry.estimatedRemainingCarbsAt(now);
     final showCarbs = remCarbs != null && remCarbs >= 1.0;
 
-    return Container(
-      padding: const EdgeInsets.all(20),
-      decoration: BoxDecoration(
-        color: EspressoPalette.cardEspresso,
-        borderRadius: BorderRadius.circular(28),
-      ),
+    return TactileCard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Text(
-            'Informações adicionais',
-            style: TextStyle(
-              fontSize: 14.5,
-              fontWeight: FontWeight.w700,
-              color: EspressoPalette.creamText,
-            ),
-          ),
+          Text('Estado da bomba e insulina', style: tt.titleMedium),
           const SizedBox(height: 14),
-          _buildInfoLine('Insulina ativa', iobStr, highlight: true),
+          _buildMetricGrid([
+            _MetricTileData(
+              label: 'Insulina ativa',
+              value: iobStr,
+              highlight: true,
+            ),
+            _MetricTileData(
+              label: 'Reservatório',
+              value: resStr,
+            ),
+            _MetricTileData(
+              label: 'Estado do sensor',
+              value: sensorStr,
+            ),
+            _MetricTileData(
+              label: 'Bateria da bomba',
+              value: batteryStr,
+            ),
+          ]),
           if (showCarbs) ...[
-            const SizedBox(height: 10),
+            const SizedBox(height: 12),
             _buildInfoLine(
               'Hidratos em absorção (estimativa)',
               '~${remCarbs.round()} g',
             ),
           ],
-          const SizedBox(height: 10),
-          _buildInfoLine('Reservatório', resStr),
-          const SizedBox(height: 10),
-          _buildInfoLine('Estado da bateria', batteryStr),
-          const SizedBox(height: 10),
-          _buildInfoLine('Estado do sensor', sensorStr),
         ],
       ),
     );
   }
 
   Widget _buildInfoLine(String label, String value, {bool highlight = false}) {
+    final p = AppPalette.of(context);
+    final tt = Theme.of(context).textTheme;
+
     return Row(
       children: [
         Expanded(
           child: Text(
             label,
-            style: const TextStyle(
-              fontSize: 13.5,
-              color: EspressoPalette.sandAccent,
-            ),
+            style: tt.bodyMedium,
           ),
         ),
+        const SizedBox(width: 8),
         Text(
           value,
-          style: TextStyle(
-            fontSize: 14.5,
-            fontWeight: FontWeight.w700,
-            color: highlight
-                ? EspressoPalette.peachAccent
-                : EspressoPalette.creamText,
+          style: tt.labelLarge!.copyWith(
+            color: highlight ? p.accent : p.textPrimary,
+            fontFeatures: const [FontFeature.tabularFigures()],
           ),
         ),
       ],
@@ -1390,6 +2364,8 @@ class _DashboardScreenState extends State<DashboardScreen>
   // =========================================================================
 
   Widget _buildSportTab() {
+    final p = AppPalette.of(context);
+    final tt = Theme.of(context).textTheme;
     final eval = _currentSportEval;
     final fitbit = _fitbitMetrics;
     final workout = eval.activeOrRecoveryWorkout;
@@ -1397,82 +2373,71 @@ class _DashboardScreenState extends State<DashboardScreen>
         !fitbit.authorized && !fitbit.hasAnyData && !_healthPermissionsGranted;
 
     return RefreshIndicator(
-      color: EspressoPalette.peachAccent,
-      backgroundColor: EspressoPalette.cardBrown,
+      color: p.accent,
+      backgroundColor: p.cardHero,
       onRefresh: _forceSyncAll,
       child: ListView(
         physics: const AlwaysScrollableScrollPhysics(),
-        padding: const EdgeInsets.fromLTRB(16, 8, 16, 28),
+        padding: const EdgeInsets.fromLTRB(16, 10, 16, 32),
         children: [
           // Sport State & Prudent Assessment Card
-          Container(
-            padding: const EdgeInsets.all(20),
-            decoration: BoxDecoration(
-              color: EspressoPalette.cardBrown,
-              borderRadius: BorderRadius.circular(28),
-            ),
+          TactileCard(
+            color: p.cardHero,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Row(
                   children: [
-                    Container(
+                    AnimatedContainer(
+                      duration: const Duration(milliseconds: 240),
+                      curve: Curves.easeOutCubic,
                       padding: const EdgeInsets.symmetric(
                         horizontal: 12,
                         vertical: 5,
                       ),
                       decoration: BoxDecoration(
                         color: eval.state == SportActivityState.active
-                            ? EspressoPalette.peachAccent
+                            ? p.accent
                             : (eval.state == SportActivityState.recovery
-                                ? EspressoPalette.lightCreamPill
-                                : EspressoPalette.cardEspresso),
-                        borderRadius: BorderRadius.circular(18),
+                                ? p.pillSurface
+                                : p.cardSubtle),
+                        borderRadius: BorderRadius.circular(16),
                       ),
                       child: Text(
                         eval.state.labelPt,
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w700,
+                        style: tt.labelMedium!.copyWith(
+                          fontWeight: FontWeight.w600,
                           color: eval.state == SportActivityState.none
-                              ? EspressoPalette.sandAccent
-                              : EspressoPalette.darkPillText,
+                              ? p.textSecondary
+                              : (eval.state == SportActivityState.recovery
+                                  ? p.onPillSurface
+                                  : p.onAccent),
                         ),
                       ),
                     ),
                     const Spacer(),
-                    if (eval.isExerciseActiveOrRecovery &&
-                        workout != null)
+                    if (eval.isExerciseActiveOrRecovery && workout != null)
                       Text(
                         workout.displayActivityName,
-                        style: const TextStyle(
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.w700,
-                          color: EspressoPalette.creamText,
-                        ),
+                        style: tt.labelLarge,
                       ),
                   ],
                 ),
                 const SizedBox(height: 16),
                 Text(
                   eval.riskLevel.labelPt,
-                  style: TextStyle(
-                    fontSize: 22,
-                    fontWeight: FontWeight.w800,
+                  style: tt.headlineMedium!.copyWith(
                     color: eval.riskLevel == SportRiskLevel.falling
-                        ? const Color(0xFFFFB4AB)
+                        ? p.hypoAlert
                         : (eval.riskLevel == SportRiskLevel.elevatedDropRisk
-                            ? EspressoPalette.peachAccent
-                            : Colors.white),
+                            ? p.hyperAlert
+                            : p.textPrimary),
                   ),
                 ),
                 const SizedBox(height: 8),
                 Text(
                   eval.summaryTextPt,
-                  style: const TextStyle(
-                    fontSize: 13,
-                    color: EspressoPalette.creamText,
-                  ),
+                  style: tt.bodyLarge,
                 ),
                 if (eval.state == SportActivityState.active &&
                     workout != null) ...[
@@ -1480,7 +2445,8 @@ class _DashboardScreenState extends State<DashboardScreen>
                   _buildMetricGrid([
                     _MetricTileData(
                       label: 'Duração decorrida',
-                      value: '${eval.activeElapsed?.inMinutes ?? workout.durationMinutes} min',
+                      value:
+                          '${eval.activeElapsed?.inMinutes ?? workout.durationMinutes} min',
                       highlight: true,
                     ),
                     _MetricTileData(
@@ -1511,55 +2477,30 @@ class _DashboardScreenState extends State<DashboardScreen>
                   ...eval.contributingFactors.map(
                     (f) => Padding(
                       padding: const EdgeInsets.only(bottom: 4),
-                      child: Text(
-                        '• $f',
-                        style: const TextStyle(
-                          fontSize: 12,
-                          color: EspressoPalette.sandAccent,
-                        ),
-                      ),
+                      child: Text('• $f', style: tt.bodySmall),
                     ),
                   ),
                 ],
                 const SizedBox(height: 12),
                 Text(
                   eval.experimentalDisclaimer,
-                  style: const TextStyle(
-                    fontSize: 11,
-                    color: EspressoPalette.sandAccent,
-                    fontStyle: FontStyle.italic,
-                  ),
+                  style: tt.labelSmall!.copyWith(fontStyle: FontStyle.italic),
                 ),
               ],
             ),
           ),
-          const SizedBox(height: 14),
+          const SizedBox(height: 16),
 
-          // Manual Workout Controls (handles delayed watch/Fitbit Health Connect sync)
-          Container(
-            padding: const EdgeInsets.all(20),
-            decoration: BoxDecoration(
-              color: EspressoPalette.cardEspresso,
-              borderRadius: BorderRadius.circular(28),
-            ),
+          // Manual Workout Controls
+          TactileCard(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text(
-                  'Controlo manual de treino',
-                  style: TextStyle(
-                    fontSize: 15,
-                    fontWeight: FontWeight.w700,
-                    color: EspressoPalette.creamText,
-                  ),
-                ),
+                Text('Controlo manual de treino', style: tt.titleMedium),
                 const SizedBox(height: 4),
-                const Text(
+                Text(
                   'Útil quando a sincronização Health Connect do relógio apenas chega após terminar a atividade.',
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: EspressoPalette.sandAccent,
-                  ),
+                  style: tt.bodySmall,
                 ),
                 const SizedBox(height: 12),
                 if (_manualWorkout != null && _manualWorkout!.isOngoing) ...[
@@ -1567,9 +2508,12 @@ class _DashboardScreenState extends State<DashboardScreen>
                     width: double.infinity,
                     child: FilledButton.icon(
                       style: FilledButton.styleFrom(
-                        backgroundColor: const Color(0xFFFFB4AB),
-                        foregroundColor: EspressoPalette.darkPillText,
-                        padding: const EdgeInsets.symmetric(vertical: 12),
+                        backgroundColor: p.hypoAlert,
+                        foregroundColor: p.onAccent,
+                        padding: const EdgeInsets.symmetric(vertical: 13),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(18),
+                        ),
                       ),
                       onPressed: _stopManualWorkout,
                       icon: const Icon(Icons.stop_circle_outlined),
@@ -1580,23 +2524,20 @@ class _DashboardScreenState extends State<DashboardScreen>
                   Wrap(
                     spacing: 8,
                     runSpacing: 8,
-                    children: SportPredictionService.supportedManualTypes
-                        .map((type) {
+                    children:
+                        SportPredictionService.supportedManualTypes.map((type) {
                       final selected = _selectedManualSport == type;
                       return ChoiceChip(
                         label: Text(
                           FitbitWorkoutSummary.workoutDisplayNamePt(type),
                         ),
                         selected: selected,
-                        labelStyle: TextStyle(
-                          fontSize: 12,
-                          color: selected
-                              ? EspressoPalette.darkPillText
-                              : EspressoPalette.creamText,
+                        labelStyle: tt.labelMedium!.copyWith(
+                          color: selected ? p.onAccent : p.textPrimary,
                         ),
-                        selectedColor: EspressoPalette.peachAccent,
-                        backgroundColor: EspressoPalette.background,
-                        side: BorderSide.none,
+                        selectedColor: p.accent,
+                        backgroundColor: p.cardSubtle,
+                        side: BorderSide(color: p.borderSubtle),
                         onSelected: (_) =>
                             setState(() => _selectedManualSport = type),
                       );
@@ -1607,9 +2548,12 @@ class _DashboardScreenState extends State<DashboardScreen>
                     width: double.infinity,
                     child: FilledButton.icon(
                       style: FilledButton.styleFrom(
-                        backgroundColor: EspressoPalette.peachAccent,
-                        foregroundColor: EspressoPalette.darkPillText,
-                        padding: const EdgeInsets.symmetric(vertical: 12),
+                        backgroundColor: p.accent,
+                        foregroundColor: p.onAccent,
+                        padding: const EdgeInsets.symmetric(vertical: 13),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(18),
+                        ),
                       ),
                       onPressed: _startManualWorkout,
                       icon: const Icon(Icons.play_arrow_rounded),
@@ -1622,28 +2566,19 @@ class _DashboardScreenState extends State<DashboardScreen>
               ],
             ),
           ),
-          const SizedBox(height: 14),
+          const SizedBox(height: 16),
 
           // Health Connect / Fitbit Overview
-          Container(
-            padding: const EdgeInsets.all(20),
-            decoration: BoxDecoration(
-              color: EspressoPalette.cardEspresso,
-              borderRadius: BorderRadius.circular(28),
-            ),
+          TactileCard(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Row(
                   children: [
-                    const Expanded(
+                    Expanded(
                       child: Text(
                         'Atividade Fitbit · 24h (Health Connect)',
-                        style: TextStyle(
-                          fontSize: 14.5,
-                          fontWeight: FontWeight.w700,
-                          color: EspressoPalette.creamText,
-                        ),
+                        style: tt.titleMedium,
                       ),
                     ),
                     IconButton(
@@ -1663,10 +2598,7 @@ class _DashboardScreenState extends State<DashboardScreen>
                                 }
                               });
                             },
-                      icon: const Icon(
-                        Icons.refresh_rounded,
-                        color: EspressoPalette.peachAccent,
-                      ),
+                      icon: Icon(Icons.refresh_rounded, color: p.accent),
                     ),
                   ],
                 ),
@@ -1674,20 +2606,16 @@ class _DashboardScreenState extends State<DashboardScreen>
                   Text(
                     fitbit.errorMessage ??
                         'Autoriza leituras de exercício, frequência cardíaca, calorias, passos e sono no Health Connect.',
-                    style: const TextStyle(
-                      fontSize: 12.5,
-                      color: EspressoPalette.sandAccent,
-                    ),
+                    style: tt.bodyMedium,
                   ),
                   const SizedBox(height: 12),
                   FilledButton.tonalIcon(
                     style: FilledButton.styleFrom(
-                      backgroundColor: EspressoPalette.peachAccent,
-                      foregroundColor: EspressoPalette.darkPillText,
+                      backgroundColor: p.accent,
+                      foregroundColor: p.onAccent,
                     ),
-                    onPressed: _isRequestingHealthAuth
-                        ? null
-                        : _authorizeHealthConnect,
+                    onPressed:
+                        _isRequestingHealthAuth ? null : _authorizeHealthConnect,
                     icon: const Icon(Icons.favorite_rounded, size: 18),
                     label: Text(
                       _isRequestingHealthAuth
@@ -1700,9 +2628,8 @@ class _DashboardScreenState extends State<DashboardScreen>
                   _buildMetricGrid([
                     _MetricTileData(
                       label: 'Passos (24h)',
-                      value: fitbit.steps24h != null
-                          ? '${fitbit.steps24h}'
-                          : '--',
+                      value:
+                          fitbit.steps24h != null ? '${fitbit.steps24h}' : '--',
                     ),
                     _MetricTileData(
                       label: 'Calorias ativas',
@@ -1726,50 +2653,27 @@ class _DashboardScreenState extends State<DashboardScreen>
           ),
 
           if (fitbit.workouts24h.isNotEmpty) ...[
-            const SizedBox(height: 14),
-            Container(
-              padding: const EdgeInsets.all(20),
-              decoration: BoxDecoration(
-                color: EspressoPalette.cardEspresso,
-                borderRadius: BorderRadius.circular(28),
-              ),
+            const SizedBox(height: 16),
+            TactileCard(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Text(
-                    'Treinos registados nas últimas 24h',
-                    style: TextStyle(
-                      fontSize: 14.5,
-                      fontWeight: FontWeight.w700,
-                      color: EspressoPalette.creamText,
-                    ),
-                  ),
-                  const SizedBox(height: 8),
+                  Text('Treinos registados nas últimas 24h', style: tt.titleMedium),
+                  const SizedBox(height: 10),
                   ...fitbit.workouts24h.take(4).map((w) {
                     return Padding(
                       padding: const EdgeInsets.symmetric(vertical: 6),
-                      child: Row(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  '${w.displayActivityName} · ${w.durationMinutes} min',
-                                  style: const TextStyle(
-                                    color: EspressoPalette.creamText,
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                                ),
-                                Text(
-                                  '${DateFormat('HH:mm').format(w.startTime)}–${DateFormat('HH:mm').format(w.endTime)} • ${w.activeKcal.round()} kcal${w.avgHr > 0 ? " • ${w.avgHr.round()} bpm" : ""}',
-                                  style: const TextStyle(
-                                    color: EspressoPalette.sandAccent,
-                                    fontSize: 12,
-                                  ),
-                                ),
-                              ],
-                            ),
+                          Text(
+                            '${w.displayActivityName} · ${w.durationMinutes} min',
+                            style: tt.labelLarge,
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            '${DateFormat('HH:mm').format(w.startTime)}–${DateFormat('HH:mm').format(w.endTime)} · ${w.activeKcal.round()} kcal${w.avgHr > 0 ? " · ${w.avgHr.round()} bpm" : ""}',
+                            style: tt.bodySmall,
                           ),
                         ],
                       ),
@@ -1785,334 +2689,520 @@ class _DashboardScreenState extends State<DashboardScreen>
   }
 
   // =========================================================================
-  // TAB 3: MÉTRICAS (Time-weighted TIR + Coverage + Simplified Terminology)
+  // TAB 3: ASSISTENTE (Chatbot Gemini + Aviso Proativo de Descidas)
+  // =========================================================================
+
+  Widget _buildAssistantTab() {
+    return AssistantChatTab(
+      telemetry: _telemetry,
+      prediction30m: _currentPrediction30m,
+      sportEval: _currentSportEval,
+      dropAssessment: _currentDropAssessment,
+      alcoholContext: _alcoholContext,
+      messages: _chatMessages,
+      isSending: _isSendingChat,
+      hasGeminiKey: _hasGeminiKey,
+      onSendMessage: _handleSendChatMessage,
+      onAlcoholChanged: _setAlcoholContext,
+      onOpenApiKeySettings: () => showGeminiApiKeySheet(
+        context: context,
+        assistantService: _assistantService,
+        onUpdated: () async {
+          final ok = await _assistantService.hasApiKey();
+          if (mounted) setState(() => _hasGeminiKey = ok);
+        },
+      ),
+      onClearChat: () async {
+        await _assistantService.clearChatHistory();
+        if (mounted) setState(() => _chatMessages = const []);
+      },
+    );
+  }
+
+  // =========================================================================
+  // TAB 4: MÉTRICAS (Time-weighted TIR + Coverage + Smooth Ring & Bar)
   // =========================================================================
 
   Widget _buildMetricsTab() {
-    final now = DateTime.now();
-    final summary = TimeInRangeService.computeWindowMetrics(
-      readings: _telemetry.sgHistory,
-      period: _selectedTirPeriod,
-      range: _targetRange,
-      asOf: now,
-    );
-    final streak = TimeInRangeService.computeInRangeStreak(
-      readings: _telemetry.sgHistory,
-      range: _targetRange,
-      asOf: now,
-    );
-    final periodMean = _telemetry.meanGlucoseInWindow(
-      _selectedTirPeriod.duration,
-      now: now,
-    );
-    final estimatedA1c = periodMean != null
-        ? (3.31 + (0.02392 * periodMean))
-        : null;
-
-    final tirPct = summary.inRangePercent;
-    final tbrPct = summary.belowRangePercent;
-    final tarPct = summary.aboveRangePercent;
+    final p = AppPalette.of(context);
+    final tt = Theme.of(context).textTheme;
+    final bool isDark = p.brightness == Brightness.dark;
+    final Color bgMeterColor =
+        isDark ? const Color(0xFF56D8E6) : const Color(0xFF007A87);
+    final Color bolusColor =
+        isDark ? const Color(0xFFB39DDB) : const Color(0xFF5E35B1);
 
     return RefreshIndicator(
-      color: EspressoPalette.peachAccent,
-      backgroundColor: EspressoPalette.cardBrown,
+      color: p.accent,
+      backgroundColor: p.cardHero,
       onRefresh: _forceSyncAll,
-      child: ListView(
-        physics: const AlwaysScrollableScrollPhysics(),
-        padding: const EdgeInsets.fromLTRB(16, 8, 16, 28),
-        children: [
-          // Period switcher: 24h | 7d | 14d
-          SegmentedButton<TirPeriod>(
-            segments: TirPeriod.values
-                .map(
-                  (p) => ButtonSegment<TirPeriod>(
-                    value: p,
-                    label: Text(p.shortLabel),
-                  ),
-                )
-                .toList(),
-            selected: {_selectedTirPeriod},
-            onSelectionChanged: (set) {
-              setState(() => _selectedTirPeriod = set.first);
-            },
-            style: SegmentedButton.styleFrom(
-              backgroundColor: EspressoPalette.cardEspresso,
-              selectedBackgroundColor: EspressoPalette.peachAccent,
-              selectedForegroundColor: EspressoPalette.darkPillText,
-              foregroundColor: EspressoPalette.creamText,
-            ),
-          ),
-          const SizedBox(height: 14),
+      child: ValueListenableBuilder<DateTime>(
+        valueListenable: _clockTick,
+        builder: (context, now, _) {
+          final summary = TimeInRangeService.computeWindowMetrics(
+            readings: _telemetry.sgHistory,
+            period: _selectedTirPeriod,
+            range: _targetRange,
+            asOf: now,
+          );
+          final streak = TimeInRangeService.computeInRangeStreak(
+            readings: _telemetry.sgHistory,
+            range: _targetRange,
+            asOf: now,
+          );
+          final periodMean = _telemetry.meanGlucoseInWindow(
+            _selectedTirPeriod.duration,
+            now: now,
+          );
+          // HbA1c estimada (GMI) lê SEMPRE os últimos 30 dias em qualquer circunstância!
+          final estimatedA1c30d = _telemetry.estimatedHbA1c30d(now: now);
+          final sgCount30d = _telemetry.sgCountInWindow(
+            const Duration(days: 30),
+            now: now,
+          );
+          final span30d = _telemetry.sgSpanInWindow(
+            const Duration(days: 30),
+            now: now,
+          );
+          final spanDays30d = span30d.inHours >= 24
+              ? '${(span30d.inHours / 24.0).toStringAsFixed(0)}d de dados'
+              : (sgCount30d > 0 ? '${span30d.inHours}h de dados' : 'sem dados');
 
-          Container(
-            padding: const EdgeInsets.all(20),
-            decoration: BoxDecoration(
-              color: EspressoPalette.cardBrown,
-              borderRadius: BorderRadius.circular(28),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    TirRingWidget(
-                      inRangePercent: tirPct,
-                      belowPercent: tbrPct,
-                      abovePercent: tarPct,
-                      size: 112,
-                      strokeWidth: 12,
-                    ),
-                    const SizedBox(width: 18),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
+          final periodSd = _telemetry.standardDeviationInWindow(
+            _selectedTirPeriod.duration,
+            now: now,
+          );
+          final periodCv = _telemetry.cvPercentInWindow(
+            _selectedTirPeriod.duration,
+            now: now,
+          );
+          final periodBoluses = _telemetry.bolusesInWindow(
+            _selectedTirPeriod.duration,
+            now: now,
+          );
+          final periodMeals = _telemetry.mealsInWindow(
+            _selectedTirPeriod.duration,
+            now: now,
+          );
+          final periodBgs = _telemetry.bgReadingsInWindow(
+            _selectedTirPeriod.duration,
+            now: now,
+          );
+          final periodAutoBasals = _telemetry.autoBasalsInWindow(
+            _selectedTirPeriod.duration,
+            now: now,
+          );
+
+          final totalPeriodBolus = periodBoluses.fold<double>(
+            0.0,
+            (sum, b) => sum + b.insulinUnits,
+          );
+          final totalPeriodCarbs = periodMeals.fold<double>(
+            0.0,
+            (sum, m) => sum + m.carbsGrams,
+          );
+          final totalPeriodAutoBasal = periodAutoBasals.fold<double>(
+            0.0,
+            (sum, b) => sum + b.bolusAmount,
+          );
+
+          final tirPct = summary.inRangePercent;
+          final tbrPct = summary.belowRangePercent;
+          final tarPct = summary.aboveRangePercent;
+
+          return ListView(
+            physics: const AlwaysScrollableScrollPhysics(),
+            padding: const EdgeInsets.fromLTRB(16, 10, 16, 32),
+            children: [
+              // Animated Period Switcher: 24h | 7d | 14d
+              AnimatedSectionEntrance(
+                delayMs: 0,
+                child: AnimatedPillSelector<TirPeriod>(
+                  options: TirPeriod.values,
+                  selected: _selectedTirPeriod,
+                  labelBuilder: (period) => period.shortLabel,
+                  expandEqually: true,
+                  onSelected: (period) {
+                    if (_selectedTirPeriod != period) {
+                      setState(() => _selectedTirPeriod = period);
+                    }
+                  },
+                ),
+              ),
+              const SizedBox(height: 16),
+
+              AnimatedSectionEntrance(
+                delayMs: 45,
+                child: TactileCard(
+                  color: p.cardHero,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
                         children: [
-                          Text(
-                            tirPct != null
-                                ? 'Tempo no alvo: ${tirPct.round()}%'
-                                : 'Tempo no alvo: --%',
-                            style: const TextStyle(
-                              fontSize: 19,
-                              fontWeight: FontWeight.w800,
-                              color: Colors.white,
-                            ),
+                          TirRingWidget(
+                            inRangePercent: tirPct,
+                            belowPercent: tbrPct,
+                            abovePercent: tarPct,
+                            size: 118,
+                            strokeWidth: 11.5,
                           ),
-                          const SizedBox(height: 4),
-                          Text(
-                            'Alvo ${_targetRange.lowMgDl}–${_targetRange.highMgDl} mg/dL • ${_selectedTirPeriod.fullLabel}',
-                            style: const TextStyle(
-                              fontSize: 12,
-                              color: EspressoPalette.sandAccent,
-                            ),
-                          ),
-                          const SizedBox(height: 8),
-                          Text(
-                            streak.displayLabelPt,
-                            style: const TextStyle(
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w600,
-                              color: EspressoPalette.peachAccent,
+                          const SizedBox(width: 20),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    Flexible(
+                                      child: Text(
+                                        'Tempo no alvo ',
+                                        style: tt.titleMedium,
+                                      ),
+                                    ),
+                                    AnimatedMetricNumber(
+                                      value: tirPct,
+                                      decimals: 0,
+                                      placeholder: '--',
+                                      suffix: '%',
+                                      style: tt.headlineMedium!.copyWith(
+                                        color: p.accent,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 4),
+                                Text(
+                                  'Alvo ${_targetRange.lowMgDl}–${_targetRange.highMgDl} mg/dL · ${_selectedTirPeriod.fullLabel}',
+                                  style: tt.bodySmall,
+                                ),
+                                const SizedBox(height: 10),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 5,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: p.cardSubtle.withValues(alpha: 0.72),
+                                    borderRadius: BorderRadius.circular(12),
+                                  ),
+                                  child: Text(
+                                    streak.displayLabelPt,
+                                    style: tt.labelMedium!.copyWith(
+                                      color: p.accent,
+                                      fontFeatures: const [
+                                        FontFeature.tabularFigures()
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ],
                             ),
                           ),
                         ],
                       ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 18),
-                _buildTirRangeBar(tbr: tbrPct, tir: tirPct, tar: tarPct),
-                const SizedBox(height: 16),
-                _buildInfoLine(
-                  'No alvo (${_targetRange.lowMgDl}–${_targetRange.highMgDl})',
-                  summary.hasSufficientData
-                      ? '${TimeInRangeSummary.formatDurationPt(summary.inRangeDuration)} (${_formatPtNumber(tirPct ?? 0, 1)}%)'
-                      : '--',
-                  highlight: true,
-                ),
-                const SizedBox(height: 8),
-                _buildInfoLine(
-                  'Abaixo (<${_targetRange.lowMgDl})',
-                  summary.hasSufficientData
-                      ? '${TimeInRangeSummary.formatDurationPt(summary.belowRangeDuration)} (${_formatPtNumber(tbrPct ?? 0, 1)}%)'
-                      : '--',
-                ),
-                const SizedBox(height: 8),
-                _buildInfoLine(
-                  'Acima (>${_targetRange.highMgDl})',
-                  summary.hasSufficientData
-                      ? '${TimeInRangeSummary.formatDurationPt(summary.aboveRangeDuration)} (${_formatPtNumber(tarPct ?? 0, 1)}%)'
-                      : '--',
-                ),
-                const SizedBox(height: 12),
-                Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                  decoration: BoxDecoration(
-                    color: EspressoPalette.cardEspresso.withValues(alpha: 0.75),
-                    borderRadius: BorderRadius.circular(14),
-                  ),
-                  child: Row(
-                    children: [
-                      Icon(
-                        summary.isPartialCoverage
-                            ? Icons.warning_amber_rounded
-                            : Icons.timeline_rounded,
-                        size: 16,
-                        color: summary.isPartialCoverage
-                            ? EspressoPalette.peachAccent
-                            : EspressoPalette.sandAccent,
+                      const SizedBox(height: 20),
+                      AnimatedTirRangeBar(
+                        tbr: tbrPct,
+                        tir: tirPct,
+                        tar: tarPct,
                       ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          summary.hasSufficientData
-                              ? 'Cobertura dos dados: ${summary.coveragePercent.round()}% (${TimeInRangeSummary.formatDurationPt(summary.coveredDuration)})${summary.isPartialCoverage ? " • dados parciais" : ""}'
-                              : 'Dados insuficientes para calcular o período selecionado.',
-                          style: const TextStyle(
-                            fontSize: 11.5,
-                            color: EspressoPalette.creamText,
-                          ),
+                      const SizedBox(height: 18),
+                      _buildInfoLine(
+                        'No alvo (${_targetRange.lowMgDl}–${_targetRange.highMgDl})',
+                        summary.hasSufficientData
+                            ? '${TimeInRangeSummary.formatDurationPt(summary.inRangeDuration)} (${_formatPtNumber(tirPct ?? 0, 1)}%)'
+                            : '--',
+                        highlight: true,
+                      ),
+                      const SizedBox(height: 10),
+                      _buildInfoLine(
+                        'Abaixo (<${_targetRange.lowMgDl})',
+                        summary.hasSufficientData
+                            ? '${TimeInRangeSummary.formatDurationPt(summary.belowRangeDuration)} (${_formatPtNumber(tbrPct ?? 0, 1)}%)'
+                            : '--',
+                      ),
+                      const SizedBox(height: 10),
+                      _buildInfoLine(
+                        'Acima (>${_targetRange.highMgDl})',
+                        summary.hasSufficientData
+                            ? '${TimeInRangeSummary.formatDurationPt(summary.aboveRangeDuration)} (${_formatPtNumber(tarPct ?? 0, 1)}%)'
+                            : '--',
+                      ),
+                      const SizedBox(height: 14),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 9,
+                        ),
+                        decoration: BoxDecoration(
+                          color: p.cardSubtle.withValues(alpha: 0.75),
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                        child: Row(
+                          children: [
+                            Icon(
+                              summary.isPartialCoverage
+                                  ? Icons.warning_amber_rounded
+                                  : Icons.timeline_rounded,
+                              size: 16,
+                              color: summary.isPartialCoverage
+                                  ? p.hyperAlert
+                                  : p.textSecondary,
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                summary.hasSufficientData
+                                    ? 'Cobertura dos dados: ${summary.coveragePercent.round()}% (${TimeInRangeSummary.formatDurationPt(summary.coveredDuration)})${summary.isPartialCoverage ? " · dados parciais" : ""}'
+                                    : 'Dados insuficientes para calcular o período selecionado.',
+                                style: tt.labelSmall!.copyWith(
+                                  color: p.textPrimary,
+                                ),
+                              ),
+                            ),
+                          ],
                         ),
                       ),
                     ],
                   ),
                 ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 14),
-
-          _buildMetricGrid([
-            _MetricTileData(
-              label: 'Glicemia média',
-              value: periodMean != null ? '${periodMean.round()} mg/dL' : '--',
-            ),
-            _MetricTileData(
-              label: 'HbA1c estimada',
-              value: estimatedA1c != null
-                  ? '${_formatPtNumber(estimatedA1c, 1)}%'
-                  : '--',
-              highlight: true,
-            ),
-          ]),
-          const SizedBox(height: 14),
-
-          // Collapsible Advanced Details (SD, CV%, Tight TIR, Markers)
-          Container(
-            decoration: BoxDecoration(
-              color: EspressoPalette.cardEspresso,
-              borderRadius: BorderRadius.circular(24),
-            ),
-            child: Theme(
-              data: Theme.of(context).copyWith(
-                dividerColor: Colors.transparent,
               ),
-              child: ExpansionTile(
-                initiallyExpanded: _showAdvancedStats,
-                onExpansionChanged: (v) =>
-                    setState(() => _showAdvancedStats = v),
-                title: const Text(
-                  'Detalhes avançados e registos',
-                  style: TextStyle(
-                    fontSize: 14.5,
-                    fontWeight: FontWeight.w700,
-                    color: EspressoPalette.creamText,
-                  ),
-                ),
-                iconColor: EspressoPalette.peachAccent,
-                collapsedIconColor: EspressoPalette.sandAccent,
-                childrenPadding: const EdgeInsets.fromLTRB(18, 0, 18, 18),
-                children: [
-                  _buildInfoLine(
-                    'Desvio-padrão',
-                    _telemetry.standardDeviation != null
-                        ? '${_formatPtNumber(_telemetry.standardDeviation!, 1)} mg/dL'
+              const SizedBox(height: 16),
+
+              AnimatedSectionEntrance(
+                delayMs: 90,
+                child: _buildMetricGrid([
+                  _MetricTileData(
+                    label: 'Glicemia média (${_selectedTirPeriod.shortLabel})',
+                    value: periodMean != null
+                        ? '${periodMean.round()} mg/dL'
                         : '--',
+                    subtitle: 'Exclui falhas do sensor',
                   ),
-                  const SizedBox(height: 8),
-                  _buildInfoLine(
-                    'Coeficiente de variação',
-                    _telemetry.cvPercent != null
-                        ? '${_formatPtNumber(_telemetry.cvPercent!, 1)}%'
+                  _MetricTileData(
+                    label: 'HbA1c estimada (30d)',
+                    value: estimatedA1c30d != null
+                        ? '${_formatPtNumber(estimatedA1c30d, 1)}%'
                         : '--',
+                    subtitle: 'Sempre últimos 30 dias · $spanDays30d',
+                    highlight: true,
                   ),
-                  const SizedBox(height: 8),
-                  _buildInfoLine(
-                    'Bólus recentes (24h)',
-                    _telemetry.bolusMarkers.isEmpty
-                        ? '--'
-                        : '${_formatPtNumber(_telemetry.totalBolusUnits, 2)} U (${_telemetry.bolusMarkers.length})',
-                  ),
-                  const SizedBox(height: 8),
-                  _buildInfoLine(
-                    'Auto-Basal SmartGuard',
-                    _telemetry.autoBasalMarkers.isEmpty
-                        ? '--'
-                        : '${_formatPtNumber(_telemetry.totalAutoBasalUnits, 2)} U (${_telemetry.autoBasalMarkers.length})',
-                  ),
-                  if (_telemetry.mealMarkers.isNotEmpty) ...[
-                    const SizedBox(height: 12),
-                    const Align(
-                      alignment: Alignment.centerLeft,
-                      child: Text(
-                        'Refeições registadas:',
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: EspressoPalette.peachAccent,
-                          fontWeight: FontWeight.w600,
-                        ),
+                ]),
+              ),
+              const SizedBox(height: 16),
+
+              // Dedicated visible card for Boluses, Carbs & Manual Fingerstick BG
+              AnimatedSectionEntrance(
+                delayMs: 130,
+                child: TactileCard(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Bólus, Hidratos e Medidor (${_selectedTirPeriod.shortLabel})',
+                        style: tt.titleMedium,
                       ),
-                    ),
-                    const SizedBox(height: 6),
-                    ..._telemetry.mealMarkers.reversed.take(4).map(
-                          (m) => Align(
-                            alignment: Alignment.centerLeft,
-                            child: Text(
-                              '• ${m.carbsGrams.round()} g hidratos (${m.displayTime ?? DateFormat('HH:mm').format(m.timestamp)})',
-                              style: const TextStyle(
-                                fontSize: 12,
-                                color: EspressoPalette.sandAccent,
-                              ),
-                            ),
+                      const SizedBox(height: 12),
+                      _buildInfoLine(
+                        'Bólus recentes',
+                        periodBoluses.isEmpty
+                            ? 'Nenhum no período'
+                            : '${_formatPtNumber(totalPeriodBolus, 2)} U (${periodBoluses.length})',
+                        highlight: periodBoluses.isNotEmpty,
+                      ),
+                      const SizedBox(height: 8),
+                      _buildInfoLine(
+                        'Hidratos registados',
+                        periodMeals.isEmpty
+                            ? 'Nenhum no período'
+                            : '${totalPeriodCarbs.round()} g (${periodMeals.length})',
+                      ),
+                      const SizedBox(height: 8),
+                      _buildInfoLine(
+                        'Medições manuais (GS)',
+                        periodBgs.isEmpty
+                            ? 'Nenhuma no período'
+                            : '${periodBgs.first.bgValue} mg/dL (${periodBgs.length})',
+                      ),
+                      if (periodBoluses.isNotEmpty) ...[
+                        const SizedBox(height: 14),
+                        Text(
+                          'Últimos bólus',
+                          style: tt.labelMedium!.copyWith(
+                            color: bolusColor,
+                            fontWeight: FontWeight.w600,
                           ),
                         ),
-                  ],
-                ],
+                        const SizedBox(height: 6),
+                        ...periodBoluses.take(5).map(
+                              (b) => Padding(
+                                padding: const EdgeInsets.only(bottom: 4),
+                                child: Row(
+                                  children: [
+                                    Icon(Icons.vaccines_rounded,
+                                        size: 13, color: bolusColor),
+                                    const SizedBox(width: 6),
+                                    Expanded(
+                                      child: Text(
+                                        '${_formatPtNumber(b.insulinUnits, 2)} U · ${b.displayTypePt}',
+                                        style: tt.bodySmall!.copyWith(
+                                          color: p.textPrimary,
+                                        ),
+                                      ),
+                                    ),
+                                    Text(
+                                      DateFormat('dd/MM HH:mm')
+                                          .format(b.timestamp.toLocal()),
+                                      style: tt.labelSmall!.copyWith(
+                                        fontFeatures: const [
+                                          FontFeature.tabularFigures()
+                                        ],
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                      ],
+                      if (periodMeals.isNotEmpty) ...[
+                        const SizedBox(height: 12),
+                        Text(
+                          'Refeições / Hidratos',
+                          style: tt.labelMedium!.copyWith(
+                            color: p.accent,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        ...periodMeals.take(5).map(
+                              (m) => Padding(
+                                padding: const EdgeInsets.only(bottom: 4),
+                                child: Row(
+                                  children: [
+                                    Icon(Icons.restaurant_rounded,
+                                        size: 13, color: p.accent),
+                                    const SizedBox(width: 6),
+                                    Expanded(
+                                      child: Text(
+                                        '${m.carbsGrams.round()} g de hidratos',
+                                        style: tt.bodySmall!.copyWith(
+                                          color: p.textPrimary,
+                                        ),
+                                      ),
+                                    ),
+                                    Text(
+                                      m.displayTime ??
+                                          DateFormat('dd/MM HH:mm')
+                                              .format(m.timestamp.toLocal()),
+                                      style: tt.labelSmall!.copyWith(
+                                        fontFeatures: const [
+                                          FontFeature.tabularFigures()
+                                        ],
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                      ],
+                      if (periodBgs.isNotEmpty) ...[
+                        const SizedBox(height: 12),
+                        Text(
+                          'Medições com o medidor à mão (GS)',
+                          style: tt.labelMedium!.copyWith(
+                            color: bgMeterColor,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        ...periodBgs.take(5).map(
+                              (bg) => Padding(
+                                padding: const EdgeInsets.only(bottom: 4),
+                                child: Row(
+                                  children: [
+                                    Icon(Icons.bloodtype_rounded,
+                                        size: 13, color: bgMeterColor),
+                                    const SizedBox(width: 6),
+                                    Expanded(
+                                      child: Text(
+                                        '${bg.bgValue} mg/dL · ${bg.isCalibration ? "Calibração" : "Medidor"}',
+                                        style: tt.bodySmall!.copyWith(
+                                          color: p.textPrimary,
+                                        ),
+                                      ),
+                                    ),
+                                    Text(
+                                      DateFormat('dd/MM HH:mm')
+                                          .format(bg.timestamp.toLocal()),
+                                      style: tt.labelSmall!.copyWith(
+                                        fontFeatures: const [
+                                          FontFeature.tabularFigures()
+                                        ],
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                      ],
+                    ],
+                  ),
+                ),
               ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
+              const SizedBox(height: 16),
 
-  Widget _buildTirRangeBar({
-    required double? tbr,
-    required double? tir,
-    required double? tar,
-  }) {
-    if (tbr == null || tir == null || tar == null) {
-      return Container(
-        height: 16,
-        decoration: BoxDecoration(
-          color: EspressoPalette.batteryTrack,
-          borderRadius: BorderRadius.circular(12),
-        ),
-      );
-    }
-
-    final tbrFlex = (tbr * 10).round().clamp(0, 1000);
-    final tirFlex = (tir * 10).round().clamp(0, 1000);
-    final tarFlex = (tar * 10).round().clamp(0, 1000);
-
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(12),
-      child: SizedBox(
-        height: 16,
-        child: Row(
-          children: [
-            if (tbrFlex > 0)
-              Expanded(
-                flex: tbrFlex,
-                child: Container(color: const Color(0xFFFFB4AB)),
+              // Smooth Collapsible Advanced Details
+              AnimatedSectionEntrance(
+                delayMs: 170,
+                child: ExpandableSectionCard(
+                  title: 'Variabilidade e SmartGuard',
+                  subtitle: 'Desvio-padrão, CV% e Auto-Basal (${_selectedTirPeriod.shortLabel})',
+                  expanded: _showAdvancedStats,
+                  onChanged: (v) => setState(() => _showAdvancedStats = v),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      _buildInfoLine(
+                        'Desvio-padrão',
+                        periodSd != null
+                            ? '${_formatPtNumber(periodSd, 1)} mg/dL'
+                            : '--',
+                      ),
+                      const SizedBox(height: 10),
+                      _buildInfoLine(
+                        'Coeficiente de variação (CV)',
+                        periodCv != null
+                            ? '${_formatPtNumber(periodCv, 1)}%'
+                            : '--',
+                      ),
+                      const SizedBox(height: 10),
+                      _buildInfoLine(
+                        'Auto-Basal SmartGuard',
+                        periodAutoBasals.isEmpty
+                            ? '--'
+                            : '${_formatPtNumber(totalPeriodAutoBasal, 2)} U (${periodAutoBasals.length})',
+                      ),
+                      const SizedBox(height: 10),
+                      _buildInfoLine(
+                        'Leituras válidas (30 dias)',
+                        '$sgCount30d',
+                      ),
+                    ],
+                  ),
+                ),
               ),
-            if (tirFlex > 0)
-              Expanded(
-                flex: tirFlex,
-                child: Container(color: EspressoPalette.batteryFill),
-              ),
-            if (tarFlex > 0)
-              Expanded(
-                flex: tarFlex,
-                child: Container(color: EspressoPalette.peachAccent),
-              ),
-          ],
-        ),
+            ],
+          );
+        },
       ),
     );
   }
 
   Widget _buildMetricGrid(List<_MetricTileData> items) {
+    final p = AppPalette.of(context);
+    final tt = Theme.of(context).textTheme;
+
     return LayoutBuilder(
       builder: (context, constraints) {
         final double tileWidth = ((constraints.maxWidth - 10) / 2).clamp(
@@ -2126,23 +3216,25 @@ class _DashboardScreenState extends State<DashboardScreen>
             return SizedBox(
               width: tileWidth,
               child: Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 13,
+                ),
                 decoration: BoxDecoration(
-                  color: item.highlight
-                      ? EspressoPalette.cardBrown
-                      : EspressoPalette.cardEspresso,
-                  borderRadius: BorderRadius.circular(20),
+                  color: item.highlight ? p.cardHero : p.cardSubtle,
+                  borderRadius: BorderRadius.circular(18),
+                  border: Border.all(
+                    color: item.highlight
+                        ? p.accent.withValues(alpha: 0.35)
+                        : p.borderSubtle,
+                  ),
                 ),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
                       item.label,
-                      style: const TextStyle(
-                        fontSize: 11.5,
-                        color: EspressoPalette.sandAccent,
-                      ),
+                      style: tt.bodySmall,
                       overflow: TextOverflow.ellipsis,
                     ),
                     const SizedBox(height: 4),
@@ -2150,14 +3242,24 @@ class _DashboardScreenState extends State<DashboardScreen>
                       item.value,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 16.5,
-                        fontWeight: FontWeight.w700,
-                        color: item.highlight
-                            ? EspressoPalette.peachAccent
-                            : EspressoPalette.creamText,
+                      style: tt.titleMedium!.copyWith(
+                        fontSize: 17,
+                        color: item.highlight ? p.accent : p.textPrimary,
+                        fontFeatures: const [FontFeature.tabularFigures()],
                       ),
                     ),
+                    if (item.subtitle != null) ...[
+                      const SizedBox(height: 3),
+                      Text(
+                        item.subtitle!,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: tt.labelSmall!.copyWith(
+                          fontSize: 10.5,
+                          color: p.textMuted,
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               ),
@@ -2169,40 +3271,38 @@ class _DashboardScreenState extends State<DashboardScreen>
   }
 
   // =========================================================================
-  // TAB 4: CONFIGURAÇÕES (Diagnostics, Sync Health, CareLink, Permissions)
+  // TAB 4: CONFIGURAÇÕES (Appearance + Diagnostics + CareLink + Permissions)
   // =========================================================================
 
   Widget _buildConfigTab() {
+    final p = AppPalette.of(context);
+    final tt = Theme.of(context).textTheme;
     final bool miniMedLocalActive =
         _accessibilityAccessGranted || _notifAccessGranted;
 
     return RefreshIndicator(
-      color: EspressoPalette.peachAccent,
-      backgroundColor: EspressoPalette.cardBrown,
+      color: p.accent,
+      backgroundColor: p.cardHero,
       onRefresh: _forceSyncAll,
       child: ListView(
         physics: const AlwaysScrollableScrollPhysics(),
-        padding: const EdgeInsets.fromLTRB(16, 8, 16, 28),
+        padding: const EdgeInsets.fromLTRB(16, 10, 16, 32),
         children: [
-          // 1. Estado da sincronização (Mandatory Diagnostics Card)
-          Container(
-            padding: const EdgeInsets.all(20),
-            decoration: BoxDecoration(
-              color: EspressoPalette.cardBrown,
-              borderRadius: BorderRadius.circular(28),
-            ),
+          // 1. Aparência & Material You Preference
+          _buildThemePreferenceCard(),
+          const SizedBox(height: 16),
+
+          // 2. Estado da sincronização (Mandatory Diagnostics Card)
+          TactileCard(
+            color: p.cardHero,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text(
+                Text(
                   'Estado da sincronização',
-                  style: TextStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.w700,
-                    color: EspressoPalette.peachAccent,
-                  ),
+                  style: tt.titleMedium!.copyWith(color: p.accent),
                 ),
-                const SizedBox(height: 12),
+                const SizedBox(height: 14),
                 _buildDiagRow(
                   'MiniMed (listeners locais)',
                   miniMedLocalActive ? 'Ligada' : 'Desligada',
@@ -2268,30 +3368,30 @@ class _DashboardScreenState extends State<DashboardScreen>
                   isWarning: _diagSnapshot.lastError != null,
                 ),
                 const SizedBox(height: 12),
-                const Text(
+                Text(
                   'Nota: a tarefa em segundo plano (~15 min) depende da gestão de bateria do Android e não garante entrega instantânea.',
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    color: EspressoPalette.sandAccent,
-                  ),
+                  style: tt.labelSmall,
                 ),
                 const SizedBox(height: 14),
                 SizedBox(
                   width: double.infinity,
                   child: FilledButton.icon(
                     style: FilledButton.styleFrom(
-                      backgroundColor: EspressoPalette.peachAccent,
-                      foregroundColor: EspressoPalette.darkPillText,
-                      padding: const EdgeInsets.symmetric(vertical: 12),
+                      backgroundColor: p.accent,
+                      foregroundColor: p.onAccent,
+                      padding: const EdgeInsets.symmetric(vertical: 13),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(18),
+                      ),
                     ),
                     onPressed: _isTestingSync ? null : _runTestSyncDiagnostic,
                     icon: _isTestingSync
-                        ? const SizedBox(
+                        ? SizedBox(
                             width: 16,
                             height: 16,
                             child: CircularProgressIndicator(
                               strokeWidth: 2,
-                              color: EspressoPalette.darkPillText,
+                              color: p.onAccent,
                             ),
                           )
                         : const Icon(Icons.play_circle_outline_rounded),
@@ -2306,18 +3406,15 @@ class _DashboardScreenState extends State<DashboardScreen>
                   const SizedBox(height: 10),
                   Text(
                     'Resultado: ${_lastTestSyncResult!.status.labelPt} — ${_lastTestSyncResult!.message}',
-                    style: const TextStyle(
-                      fontSize: 12,
-                      color: EspressoPalette.creamText,
-                    ),
+                    style: tt.bodySmall!.copyWith(color: p.textPrimary),
                   ),
                 ],
               ],
             ),
           ),
-          const SizedBox(height: 14),
+          const SizedBox(height: 16),
 
-          // 2. Quick Settings & Permissions Grid
+          // 3. Quick Settings & Permissions Grid
           Row(
             children: [
               Expanded(
@@ -2439,15 +3536,99 @@ class _DashboardScreenState extends State<DashboardScreen>
               ),
             ],
           ),
-          const SizedBox(height: 16),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                child: _buildHomeActionTile(
+                  icon: Icons.auto_awesome_rounded,
+                  title: 'Assistente Gemini',
+                  subtitle: _hasGeminiKey ? 'API configurada' : 'Configurar chave',
+                  active: _hasGeminiKey,
+                  onTap: () => showGeminiApiKeySheet(
+                    context: context,
+                    assistantService: _assistantService,
+                    onUpdated: () async {
+                      final ok = await _assistantService.hasApiKey();
+                      if (mounted) setState(() => _hasGeminiKey = ok);
+                    },
+                  ),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: _buildHomeActionTile(
+                  icon: Icons.local_bar_rounded,
+                  title: 'Modo Álcool',
+                  subtitle: (_alcoholContext != null &&
+                          _alcoholContext!.isActiveAt(DateTime.now()))
+                      ? 'Ativo (${_alcoholContext!.elapsedLabelPtAt(DateTime.now())})'
+                      : 'Desativado',
+                  active: _alcoholContext != null &&
+                      _alcoholContext!.isActiveAt(DateTime.now()),
+                  onTap: () => setState(() => _selectedTabIndex = 2),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                child: _buildHomeActionTile(
+                  icon: Icons.emergency_rounded,
+                  title: 'Emergência SOS',
+                  subtitle: _emergencyConfig.activeContacts.isEmpty
+                      ? 'Configurar pais'
+                      : '${_emergencyConfig.activeContacts.length} contactos · ${_smsPermissionGranted ? "SMS ativo" : "Autorizar SMS"}',
+                  active: _emergencyConfig.autoSmsEnabled &&
+                      _smsPermissionGranted &&
+                      _emergencyConfig.activeContacts.isNotEmpty,
+                  onTap: () => showEmergencySettingsSheet(
+                    context: context,
+                    emergencyService: _emergencyService,
+                    currentConfig: _emergencyConfig,
+                    telemetry: _telemetry,
+                    prediction30m: _currentPrediction30m,
+                    sportEval: _currentSportEval,
+                    alcoholContext: _alcoholContext,
+                    onSaved: (updated) async {
+                      await _emergencyService.saveConfig(updated);
+                      final smsOk =
+                          await _emergencyService.isSendSmsPermissionGranted();
+                      if (mounted) {
+                        setState(() {
+                          _emergencyConfig = updated;
+                          _smsPermissionGranted = smsOk;
+                        });
+                      }
+                    },
+                    onTriggerManualSos: _openManualSos,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: _buildHomeActionTile(
+                  icon: Icons.phone_in_talk_rounded,
+                  title: 'SOS / 112',
+                  subtitle: 'Desmaio ou hipo grave',
+                  active: true,
+                  onTap: _openManualSos,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 18),
 
           OutlinedButton.icon(
             style: OutlinedButton.styleFrom(
-              foregroundColor: EspressoPalette.sandAccent,
-              side: BorderSide(
-                color: EspressoPalette.sandAccent.withValues(alpha: 0.4),
+              foregroundColor: p.textSecondary,
+              side: BorderSide(color: p.borderSubtle),
+              padding: const EdgeInsets.symmetric(vertical: 13),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(18),
               ),
-              padding: const EdgeInsets.symmetric(vertical: 12),
             ),
             onPressed: () async {
               await _notificationService.clearBridgeState();
@@ -2470,17 +3651,58 @@ class _DashboardScreenState extends State<DashboardScreen>
     );
   }
 
+  Widget _buildThemePreferenceCard() {
+    final p = AppPalette.of(context);
+    final tt = Theme.of(context).textTheme;
+
+    return AnimatedBuilder(
+      animation: _themeController,
+      builder: (context, _) {
+        final current = _themeController.preset;
+        return TactileCard(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Icon(Icons.palette_outlined, color: p.accent, size: 19),
+                  const SizedBox(width: 8),
+                  Text('Aparência e cores', style: tt.titleMedium),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Text(
+                current.descriptionPt,
+                style: tt.bodySmall,
+              ),
+              const SizedBox(height: 12),
+              AnimatedPillSelector<AppColorPreset>(
+                options: AppColorPreset.values,
+                selected: current,
+                expandEqually: true,
+                labelBuilder: (preset) => preset.labelPt,
+                onSelected: (next) => _themeController.setPreset(next),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
   Widget _buildDiagRow(
     String label,
     String value, {
     bool? ok,
     bool isWarning = false,
   }) {
+    final p = AppPalette.of(context);
+    final tt = Theme.of(context).textTheme;
     final Color valueColor = isWarning
-        ? const Color(0xFFFFB4AB)
+        ? p.hypoAlert
         : (ok == null
-            ? EspressoPalette.creamText
-            : (ok ? EspressoPalette.peachAccent : const Color(0xFFFFB4AB)));
+            ? p.textPrimary
+            : (ok ? p.accent : p.hypoAlert));
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 7),
@@ -2489,13 +3711,7 @@ class _DashboardScreenState extends State<DashboardScreen>
         children: [
           Expanded(
             flex: 5,
-            child: Text(
-              label,
-              style: const TextStyle(
-                fontSize: 12.5,
-                color: EspressoPalette.sandAccent,
-              ),
-            ),
+            child: Text(label, style: tt.bodySmall),
           ),
           const SizedBox(width: 8),
           Expanded(
@@ -2503,8 +3719,7 @@ class _DashboardScreenState extends State<DashboardScreen>
             child: Text(
               value,
               textAlign: TextAlign.end,
-              style: TextStyle(
-                fontSize: 12.5,
+              style: tt.labelMedium!.copyWith(
                 fontWeight: FontWeight.w600,
                 color: valueColor,
               ),
@@ -2527,59 +3742,128 @@ class _DashboardScreenState extends State<DashboardScreen>
     required bool active,
     required VoidCallback onTap,
   }) {
-    return Material(
-      color: active ? EspressoPalette.cardBrown : EspressoPalette.cardEspresso,
-      borderRadius: BorderRadius.circular(24),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(24),
-        onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
-          child: Row(
-            children: [
-              Container(
-                padding: const EdgeInsets.all(9),
-                decoration: BoxDecoration(
-                  color: active
-                      ? EspressoPalette.peachAccent.withValues(alpha: 0.16)
-                      : EspressoPalette.background,
-                  borderRadius: BorderRadius.circular(14),
+    final p = AppPalette.of(context);
+    final tt = Theme.of(context).textTheme;
+
+    return TactileCard(
+      color: active ? p.cardHero : p.cardPrimary,
+      borderRadius: 22,
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+      onTap: onTap,
+      child: Row(
+        children: [
+          Container(
+            padding: const EdgeInsets.all(9),
+            decoration: BoxDecoration(
+              color: active
+                  ? p.accent.withValues(alpha: 0.16)
+                  : p.cardSubtle,
+              borderRadius: BorderRadius.circular(14),
+            ),
+            child: Icon(
+              icon,
+              color: active ? p.accent : p.textSecondary,
+              size: 19,
+            ),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  title,
+                  style: tt.labelLarge!.copyWith(fontSize: 13),
+                  overflow: TextOverflow.ellipsis,
                 ),
-                child: Icon(
-                  icon,
-                  color: active
-                      ? EspressoPalette.peachAccent
-                      : EspressoPalette.sandAccent,
-                  size: 19,
+                const SizedBox(height: 2),
+                Text(
+                  subtitle,
+                  style: tt.labelSmall,
+                  overflow: TextOverflow.ellipsis,
                 ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      title,
-                      style: const TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w700,
-                        color: EspressoPalette.creamText,
-                      ),
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      subtitle,
-                      style: const TextStyle(
-                        fontSize: 11.5,
-                        color: EspressoPalette.sandAccent,
-                      ),
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ],
-                ),
-              ),
-            ],
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Preserves scroll position and state via [IndexedStack] while adding a fluid,
+/// 120 Hz directional slide + subtle scale + fade transition on tab switches.
+class _SmoothIndexedStack extends StatefulWidget {
+  final int index;
+  final List<Widget> children;
+
+  const _SmoothIndexedStack({
+    super.key,
+    required this.index,
+    required this.children,
+  });
+
+  @override
+  State<_SmoothIndexedStack> createState() => _SmoothIndexedStackState();
+}
+
+class _SmoothIndexedStackState extends State<_SmoothIndexedStack>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller;
+  late final Animation<double> _fade;
+  late final Animation<double> _scale;
+  double _direction = 1.0;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 280),
+    )..value = 1.0;
+    final curved = CurvedAnimation(
+      parent: _controller,
+      curve: Curves.easeOutQuart,
+    );
+    _fade = Tween<double>(begin: 0.45, end: 1.0).animate(curved);
+    _scale = Tween<double>(begin: 0.975, end: 1.0).animate(curved);
+  }
+
+  @override
+  void didUpdateWidget(covariant _SmoothIndexedStack oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.index != widget.index) {
+      _direction = widget.index > oldWidget.index ? 1.0 : -1.0;
+      _controller
+        ..reset()
+        ..forward();
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final slideAnim = Tween<Offset>(
+      begin: Offset(_direction * 0.045, 0.008),
+      end: Offset.zero,
+    ).animate(
+      CurvedAnimation(parent: _controller, curve: Curves.easeOutQuart),
+    );
+
+    return FadeTransition(
+      opacity: _fade,
+      child: SlideTransition(
+        position: slideAnim,
+        child: ScaleTransition(
+          scale: _scale,
+          child: IndexedStack(
+            index: widget.index,
+            children: widget.children,
           ),
         ),
       ),
@@ -2590,11 +3874,13 @@ class _DashboardScreenState extends State<DashboardScreen>
 class _MetricTileData {
   final String label;
   final String value;
+  final String? subtitle;
   final bool highlight;
 
   const _MetricTileData({
     required this.label,
     required this.value,
+    this.subtitle,
     this.highlight = false,
   });
 }

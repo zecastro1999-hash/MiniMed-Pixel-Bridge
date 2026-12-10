@@ -2,6 +2,8 @@ import 'package:flutter/widgets.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:workmanager/workmanager.dart';
 import 'carelink_service.dart';
+import 'emergency_alert_service.dart';
+import 'gemini_assistant_service.dart';
 import 'glucose_prediction_service.dart';
 import 'health_connect_service.dart';
 import 'notification_service.dart';
@@ -35,19 +37,29 @@ void callbackDispatcher() {
         localState,
       );
 
-      // 3. Persist up to 14 days of history cleanly across restarts
+      // 3. Persist up to 30 days of history, meals, boluses, manual BG & auto-basal
       final mergedHistory =
           await historyStore.mergeAndSaveSgHistory(telemetry.sgHistory);
       final mergedMeals =
           await historyStore.mergeAndSaveMeals(telemetry.mealMarkers);
+      final mergedBoluses =
+          await historyStore.mergeAndSaveBoluses(telemetry.bolusMarkers);
+      final mergedBg =
+          await historyStore.mergeAndSaveBgReadings(telemetry.bgMarkers);
+      final mergedAutoBasals =
+          await historyStore.mergeAndSaveAutoBasals(telemetry.autoBasalMarkers);
       telemetry = telemetry.copyWith(
         sgHistory: mergedHistory,
         mealMarkers: mergedMeals,
+        bolusMarkers: mergedBoluses,
+        bgMarkers: mergedBg,
+        autoBasalMarkers: mergedAutoBasals,
       );
       await careLinkService.cacheTelemetry(telemetry);
 
       final range = await historyStore.loadTargetRange();
       final manualSession = await historyStore.loadManualWorkout();
+      final alcoholContext = await historyStore.loadAlcoholContext();
 
       // 4. Read Fitbit Health Connect metrics if already authorized in background
       final fitbitMetrics = await healthService.fetchFitbitMetrics24h(
@@ -68,6 +80,56 @@ void callbackDispatcher() {
         telemetry: telemetry,
         isExerciseActiveOrRecovery: sportEval.isExerciseActiveOrRecovery,
       );
+
+      // 4b. Evaluate proactive drop risk & append alert into Assistant chat history if needed
+      final assistantService = GeminiAssistantService();
+      final dropAssessment = GeminiAssistantService.assessDropRisk(
+        telemetry: telemetry,
+        prediction30m: pred30m,
+        sportEval: sportEval,
+        alcoholContext: alcoholContext,
+        targetRange: range,
+      );
+      if (await assistantService.shouldEmitProactiveWarning(dropAssessment)) {
+        final warningMsg = await assistantService.generateProactiveWarning(
+          telemetry: telemetry,
+          prediction30m: pred30m,
+          sportEval: sportEval,
+          assessment: dropAssessment,
+          alcoholContext: alcoholContext,
+          targetRange: range,
+        );
+        final existingChat = await assistantService.loadChatHistory();
+        await assistantService.saveChatHistory([...existingChat, warningMsg]);
+      }
+
+      // 4c. Check severe hypoglycemia emergency condition in background
+      // (dispatches AI SMS report if platform channel is attached and SMS granted;
+      // fails cleanly when running in a headless WorkManager isolate)
+      try {
+        final emergencyService = EmergencyAlertService(
+          geminiService: assistantService,
+        );
+        final emergencyConfig = await emergencyService.loadConfig();
+        if (emergencyConfig.autoSmsEnabled &&
+            EmergencyAlertService.isEmergencyCondition(
+              telemetry: telemetry,
+              prediction30m: pred30m,
+              config: emergencyConfig,
+            ) &&
+            !await emergencyService.isWithinCooldown()) {
+          await emergencyService.dispatchEmergencySms(
+            config: emergencyConfig,
+            telemetry: telemetry,
+            prediction30m: pred30m,
+            sportEval: sportEval,
+            alcoholContext: alcoholContext,
+            manualSos: false,
+          );
+        }
+      } catch (e) {
+        debugPrint('Background emergency check skipped: ${e.runtimeType}');
+      }
 
       // 5. Write pending & new SG/meal readings to Google Health Connect
       final hcSummary = await healthService.syncTelemetryToHealthConnect(
