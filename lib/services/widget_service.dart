@@ -35,6 +35,7 @@ class WidgetService {
     SportEvaluationResult? sportEvaluation,
     TargetRangeConfig range = TargetRangeConfig.defaultRange,
     bool careLinkReauthRequired = false,
+    bool skipMainActivityChannel = false,
   }) async {
     try {
       final sanitizedRange = range.sanitized();
@@ -55,6 +56,16 @@ class WidgetService {
         HomeWidget.saveWidgetData<String>(
           'sensor_alert_title',
           primaryAlert?.titlePt ?? '',
+        ),
+        HomeWidget.saveWidgetData<String>(
+          'sensor_alert_code',
+          primaryAlert?.code ?? '',
+        ),
+        HomeWidget.saveWidgetData<String>(
+          'sensor_alert_ts_ms',
+          primaryAlert?.timestamp != null
+              ? primaryAlert!.timestamp!.millisecondsSinceEpoch.toString()
+              : '',
         ),
         HomeWidget.saveWidgetData<String>(
           'sensor_alert_invalidates_sg',
@@ -191,11 +202,12 @@ class WidgetService {
         qualifiedAndroidName: qualifiedAndroidName,
       );
 
-      try {
-        await _notifChannel.invokeMethod('refreshRichNotification');
-      } catch (_) {
-        // Ignored inside headless background WorkManager isolates;
-        // MinimedWidgetProvider.onUpdate also triggers rich notification update natively!
+      if (!skipMainActivityChannel) {
+        try {
+          await _notifChannel.invokeMethod('refreshRichNotification');
+        } catch (_) {
+          // MinimedWidgetProvider.onReceive also updates the rich notification natively.
+        }
       }
 
       return result ?? false;

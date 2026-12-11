@@ -729,6 +729,8 @@ class CareLinkService {
             clearLastRefreshTestSucceeded: true,
             clearLastRefreshTestMessage: true,
           );
+    final prefs = await _prefsProvider();
+    await prefs?.remove(prefKeyCachedRole);
     await saveTokenBundle(updated);
     return updated;
   }
@@ -1516,61 +1518,78 @@ class CareLinkService {
       };
 
       final prefs = await _prefsProvider();
+      final cachedRole = prefs?.getString(prefKeyCachedRole)?.trim();
+      var resolvedPatientId = (patientIdOverride != null &&
+              patientIdOverride.trim().isNotEmpty)
+          ? patientIdOverride.trim()
+          : prefs?.getString(prefKeyPatientId)?.trim();
       var resolvedRole =
-          (patientIdOverride != null && patientIdOverride.isNotEmpty)
+          (patientIdOverride != null && patientIdOverride.trim().isNotEmpty)
               ? 'carepartner'
-              : (prefs?.getString(prefKeyCachedRole) ?? 'patient');
-      var resolvedPatientId = patientIdOverride;
+              : (cachedRole != null && cachedRole.isNotEmpty
+                  ? cachedRole
+                  : 'patient');
 
-      // Resolve user role & patient link if CarePartner (matches carelink_client2.py)
-      final usersMeUri = Uri.parse('${endpoints.baseUrlCareLink}/users/me');
-      _requireHttps(usersMeUri);
-      final meResp = await _httpClient
-          .get(usersMeUri, headers: headers)
-          .timeout(const Duration(seconds: 10));
+      final bool hasCachedRoleAndPatient = cachedRole != null &&
+          cachedRole.isNotEmpty &&
+          (cachedRole != 'carepartner' ||
+              (resolvedPatientId != null && resolvedPatientId.isNotEmpty));
 
-      if (meResp.statusCode == 401 || meResp.statusCode == 403) {
-        throw CareLinkAuthException(
-          CareLinkAuthErrorKind.reauthRequired,
-          'Token rejeitado em /users/me (HTTP ${meResp.statusCode}).',
-          statusCode: meResp.statusCode,
-        );
-      }
+      // Only query /users/me (and /links/patients) when role/patientId is NOT yet
+      // cached (e.g. first login or after re-authentication), eliminating a
+      // redundant HTTP round-trip on every single telemetry refresh!
+      if (!hasCachedRoleAndPatient &&
+          (patientIdOverride == null || patientIdOverride.trim().isEmpty)) {
+        final usersMeUri = Uri.parse('${endpoints.baseUrlCareLink}/users/me');
+        _requireHttps(usersMeUri);
+        final meResp = await _httpClient
+            .get(usersMeUri, headers: headers)
+            .timeout(const Duration(seconds: 10));
 
-      if (meResp.statusCode == 200) {
-        final meJson = Map<String, dynamic>.from(jsonDecode(meResp.body) as Map);
-        final roleStr = meJson['role']?.toString() ?? '';
-        if (roleStr == 'CARE_PARTNER' || roleStr == 'CARE_PARTNER_OUS') {
-          resolvedRole = 'carepartner';
-          await prefs?.setString(prefKeyCachedRole, 'carepartner');
-          if (resolvedPatientId == null || resolvedPatientId.isEmpty) {
-            final patientsUri =
-                Uri.parse('${endpoints.baseUrlCareLink}/links/patients');
-            _requireHttps(patientsUri);
-            final pResp = await _httpClient
-                .get(patientsUri, headers: headers)
-                .timeout(const Duration(seconds: 10));
-            if (pResp.statusCode == 401 || pResp.statusCode == 403) {
-              throw CareLinkAuthException(
-                CareLinkAuthErrorKind.reauthRequired,
-                'Token rejeitado em /links/patients.',
-                statusCode: pResp.statusCode,
-              );
-            }
-            if (pResp.statusCode == 200) {
-              final pList = jsonDecode(pResp.body) as List;
-              if (pList.isNotEmpty && pList.first is Map) {
-                resolvedPatientId = pList.first['username']?.toString();
-                if (resolvedPatientId != null &&
-                    resolvedPatientId.isNotEmpty) {
-                  await prefs?.setString(prefKeyPatientId, resolvedPatientId);
+        if (meResp.statusCode == 401 || meResp.statusCode == 403) {
+          throw CareLinkAuthException(
+            CareLinkAuthErrorKind.reauthRequired,
+            'Token rejeitado em /users/me (HTTP ${meResp.statusCode}).',
+            statusCode: meResp.statusCode,
+          );
+        }
+
+        if (meResp.statusCode == 200) {
+          final meJson =
+              Map<String, dynamic>.from(jsonDecode(meResp.body) as Map);
+          final roleStr = meJson['role']?.toString() ?? '';
+          if (roleStr == 'CARE_PARTNER' || roleStr == 'CARE_PARTNER_OUS') {
+            resolvedRole = 'carepartner';
+            await prefs?.setString(prefKeyCachedRole, 'carepartner');
+            if (resolvedPatientId == null || resolvedPatientId.isEmpty) {
+              final patientsUri =
+                  Uri.parse('${endpoints.baseUrlCareLink}/links/patients');
+              _requireHttps(patientsUri);
+              final pResp = await _httpClient
+                  .get(patientsUri, headers: headers)
+                  .timeout(const Duration(seconds: 10));
+              if (pResp.statusCode == 401 || pResp.statusCode == 403) {
+                throw CareLinkAuthException(
+                  CareLinkAuthErrorKind.reauthRequired,
+                  'Token rejeitado em /links/patients.',
+                  statusCode: pResp.statusCode,
+                );
+              }
+              if (pResp.statusCode == 200) {
+                final pList = jsonDecode(pResp.body) as List;
+                if (pList.isNotEmpty && pList.first is Map) {
+                  resolvedPatientId = pList.first['username']?.toString();
+                  if (resolvedPatientId != null &&
+                      resolvedPatientId.isNotEmpty) {
+                    await prefs?.setString(prefKeyPatientId, resolvedPatientId);
+                  }
                 }
               }
             }
+          } else {
+            resolvedRole = 'patient';
+            await prefs?.setString(prefKeyCachedRole, 'patient');
           }
-        } else {
-          resolvedRole = 'patient';
-          await prefs?.setString(prefKeyCachedRole, 'patient');
         }
       }
 

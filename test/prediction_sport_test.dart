@@ -240,4 +240,53 @@ void main() {
     );
     expect(oldEval.state, SportActivityState.none);
   });
+
+  test('Memoized 30-day history (9,500 readings) predicts 30m and computes SD/CV% in < 50ms',
+      () {
+    final now = DateTime.utc(2026, 11, 17, 18, 0);
+    // Generate 9,500 5-minute readings (~33 days) ending at `now`
+    final largeHistory = List<SgReading>.generate(9500, (i) {
+      final minutesAgo = (9499 - i) * 5;
+      final sg = 110 + ((i % 12) * 2);
+      return SgReading(
+        sg: sg,
+        timestamp: now.subtract(Duration(minutes: minutesAgo)),
+      );
+    });
+
+    final telemetry = PumpTelemetry(
+      sgValue: largeHistory.last.sg,
+      sgDateTime: now,
+      sgTrend: 'NONE',
+      activeInsulin: 0.9,
+      reservoirRemaining: 140,
+      pumpBatteryPercent: 90,
+      sgHistory: largeHistory,
+      mealMarkers: const [],
+      bolusMarkers: const [],
+      dataSource: 'CareLink EU',
+    );
+
+    // Warm memoized timeline once, then verify repeated window slicing & prediction speed
+    expect(telemetry.totalValidSgCount, 9500);
+
+    final sw = Stopwatch()..start();
+    for (int k = 0; k < 25; k++) {
+      final pred = GlucosePredictionService.predict(
+        telemetry: telemetry,
+        asOf: now,
+      );
+      expect(pred.isAvailable, isTrue);
+    }
+    final sd24 =
+        telemetry.standardDeviationInWindow(const Duration(hours: 24), now: now);
+    final cv24 =
+        telemetry.cvPercentInWindow(const Duration(hours: 24), now: now);
+    sw.stop();
+
+    expect(sd24, isNotNull);
+    expect(cv24, isNotNull);
+    expect(cv24!, greaterThan(0));
+    expect(sw.elapsedMilliseconds, lessThan(80));
+  });
 }

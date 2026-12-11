@@ -35,8 +35,8 @@ class _FakeEmergencyGateway implements EmergencyDispatchGateway {
   _FakeEmergencyGateway({
     this.smsPermissionGranted = true,
   }) : bundledContacts = const [
-          EmergencyContact(name: 'Mãe', phone: '+351910000001'),
-          EmergencyContact(name: 'Pai', phone: '+351910000002'),
+          EmergencyContact(name: 'Mãe', phone: 'test-contact-1'),
+          EmergencyContact(name: 'Pai', phone: 'test-contact-2'),
         ];
 
   @override
@@ -160,7 +160,9 @@ void main() {
       );
     });
 
-    test('triggers when pump is suspended and 30m prediction drops <= 40', () {
+    test(
+        'does NOT trigger from 30m prediction <= 40 when actual sensor reading is still above 40',
+        () {
       final telemetry = PumpTelemetry.empty().copyWith(
         sgValue: 50,
         sgDateTime: now.subtract(const Duration(minutes: 2)),
@@ -185,11 +187,11 @@ void main() {
           config: const EmergencyAlertConfig(),
           asOf: now,
         ),
-        isTrue,
+        isFalse,
       );
     });
 
-    test('does not trigger on safe glucose or stale reading', () {
+    test('does not trigger on safe glucose, stale reading, or stale SEVERE_LOW_SG alert', () {
       final safe = PumpTelemetry.empty().copyWith(
         sgValue: 112,
         sgDateTime: now.subtract(const Duration(minutes: 2)),
@@ -199,6 +201,23 @@ void main() {
         sgValue: 38,
         sgDateTime: now.subtract(const Duration(minutes: 35)),
         sgTrend: 'DOWN',
+      );
+      final staleSevereLowAlert = PumpTelemetry.empty().copyWith(
+        sgValue: 115,
+        sgDateTime: now.subtract(const Duration(minutes: 2)),
+        sensorAlerts: [
+          SensorAlert.fromCareLinkCode(
+            'BELOW_40',
+            timestamp: now.subtract(const Duration(minutes: 25)),
+          )!,
+        ],
+      );
+      final staleSevereLowAlertFallbackClock = PumpTelemetry.empty().copyWith(
+        sgValue: 39,
+        sgDateTime: now.subtract(const Duration(minutes: 25)),
+        sensorAlerts: [
+          SensorAlert.fromCareLinkCode('BELOW_40')!,
+        ],
       );
       final pred = GlucosePredictionService.predict(telemetry: safe, asOf: now);
 
@@ -219,6 +238,53 @@ void main() {
           asOf: now,
         ),
         isFalse,
+      );
+      expect(
+        EmergencyAlertService.isEmergencyCondition(
+          telemetry: staleSevereLowAlert,
+          prediction30m: pred,
+          config: const EmergencyAlertConfig(),
+          asOf: now,
+        ),
+        isFalse,
+      );
+      expect(
+        EmergencyAlertService.isEmergencyCondition(
+          telemetry: staleSevereLowAlertFallbackClock,
+          prediction30m: pred,
+          config: const EmergencyAlertConfig(),
+          asOf: now,
+        ),
+        isFalse,
+      );
+    });
+
+    test('loadConfig respects explicitly saved config and never overwrites user-edited contacts',
+        () async {
+      final fakeGateway = _FakeEmergencyGateway();
+      final service = EmergencyAlertService(
+        gateway: fakeGateway,
+        geminiService: GeminiAssistantService(
+          credentialStore: InMemoryCredentialStore(),
+          bundledKeyProvider: () async => null,
+        ),
+      );
+
+      // User explicitly saves custom config with empty contacts & custom medical profile
+      const customSaved = EmergencyAlertConfig(
+        patientName: 'Zé',
+        patientMedicalProfile: 'Perfil personalizado sem contactos',
+        autoSmsEnabled: false,
+        contacts: [],
+      );
+      await service.saveConfig(customSaved);
+
+      final reloaded = await service.loadConfig();
+      expect(reloaded.contacts, isEmpty);
+      expect(reloaded.autoSmsEnabled, isFalse);
+      expect(
+        reloaded.patientMedicalProfile,
+        'Perfil personalizado sem contactos',
       );
     });
   });
@@ -329,6 +395,9 @@ void main() {
       );
       expect(voiceScript, contains('serviços médicos'));
       expect(voiceScript, contains('INEM'));
+      expect(voiceScript, contains('Homem de 18 anos'));
+      expect(voiceScript, contains('celíaco'));
+      expect(voiceScript, contains('glúten'));
       expect(voiceScript, contains('hipoglicemia severa'));
       expect(voiceScript, contains('Rua de Santa Catarina, Porto'));
     });
@@ -399,7 +468,12 @@ void main() {
         geminiService: gemini,
         nowProvider: () => now,
       );
-      final config = await service.loadConfig();
+      const config = EmergencyAlertConfig(
+        contacts: [
+          EmergencyContact(name: 'Mãe', phone: 'test-contact-1'),
+          EmergencyContact(name: 'Pai', phone: 'test-contact-2'),
+        ],
+      );
       final telemetry = PumpTelemetry.empty().copyWith(
         sgValue: 39,
         sgDateTime: now.subtract(const Duration(minutes: 1)),
@@ -415,6 +489,11 @@ void main() {
         fitbitMetrics: const FitbitHealthMetrics(),
         asOf: now,
       );
+
+      tester.view.physicalSize = const Size(1200, 2000);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
 
       await tester.pumpWidget(
         MaterialApp(
@@ -439,23 +518,22 @@ void main() {
           ),
         ),
       );
-
-      // 1. Open dialog and cancel immediately -> zero SMS sent
+      // 1. Stage 1 (15s pre-warning): cancel immediately -> zero SMS sent
       await tester.tap(find.text('Open SOS'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 200));
 
       expect(find.text('Zé, estás consciente?'), findsOneWidget);
-      await tester.tap(find.text('Estou bem — Cancelar tudo'));
-      await tester.pumpAndSettle();
+      await tester.tap(find.text('ESTOU BEM — CANCELAR'));
+      await tester.pump(const Duration(milliseconds: 300));
       expect(fakeGateway.sentSms, isEmpty);
 
-      // 2. Open dialog, send SMS now -> enters 10:00 wait, trigger 15s siren, trigger AI voice
+      // 2. Stage 1 -> Stage 2 (1st SMS + 10:00 wait) -> Stage 3 (15s Siren) -> Cancel Siren
       await tester.tap(find.text('Open SOS'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 200));
 
-      await tester.tap(find.text('Enviar SMS aos pais AGORA'));
+      await tester.tap(find.text('Avisar pais agora'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 200));
 
@@ -463,24 +541,15 @@ void main() {
       expect(find.text('Pais avisados · Espera 112'), findsOneWidget);
       expect(find.textContaining('SMS enviado para Mãe e Pai'), findsOneWidget);
 
-      await tester.ensureVisible(find.text('Falar Voz IA'));
       await tester.pump();
-      await tester.tap(find.text('Falar Voz IA'));
-      await tester.pump();
-      expect(fakeGateway.spokenTexts.length, 1);
-      expect(fakeGateway.spokenTexts.first, contains('INEM'));
-
-      await tester.ensureVisible(find.text('Sirene 15s já'));
-      await tester.pump();
-      await tester.tap(find.text('Sirene 15s já'));
+      await tester.tap(find.text('Avançar para sirene + 112 agora'));
       await tester.pump();
       expect(fakeGateway.sirenStartCalls, 1);
       expect(find.text('PARAR SIRENE — ESTOU BEM'), findsOneWidget);
 
-      await tester.ensureVisible(find.text('PARAR SIRENE — ESTOU BEM'));
       await tester.pump();
       await tester.tap(find.text('PARAR SIRENE — ESTOU BEM'));
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 300));
       expect(fakeGateway.sirenStopCalls, greaterThanOrEqualTo(1));
     });
   });

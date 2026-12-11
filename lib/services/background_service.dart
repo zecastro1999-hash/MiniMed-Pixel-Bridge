@@ -1,4 +1,5 @@
 import 'package:flutter/widgets.dart';
+import 'package:home_widget/home_widget.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:workmanager/workmanager.dart';
 import 'carelink_service.dart';
@@ -103,32 +104,38 @@ void callbackDispatcher() {
         await assistantService.saveChatHistory([...existingChat, warningMsg]);
       }
 
-      // 4c. Check severe hypoglycemia emergency condition in background
-      // (dispatches AI SMS report if platform channel is attached and SMS granted;
-      // fails cleanly when running in a headless WorkManager isolate)
+      // 4c. Check severe hypoglycemia in background WITHOUT invoking MainActivity's
+      // MethodChannel (detached in headless WorkManager isolates). Instead, prepare
+      // the report and signal HomeWidgetPreferences so native Android raises the
+      // high-priority Emergency SOS notification immediately.
       try {
-        final emergencyService = EmergencyAlertService(
-          geminiService: assistantService,
-        );
-        final emergencyConfig = await emergencyService.loadConfig();
-        if (emergencyConfig.autoSmsEnabled &&
+        final prefs = await SharedPreferences.getInstance();
+        final rawCfg = prefs.getString(EmergencyAlertService.prefKeyEmergencyConfig);
+        final emergencyConfig = (rawCfg != null && rawCfg.isNotEmpty)
+            ? EmergencyAlertService(geminiService: assistantService).loadConfig()
+            : Future.value(const EmergencyAlertConfig());
+        final cfg = await emergencyConfig;
+        if (cfg.autoSmsEnabled &&
             EmergencyAlertService.isEmergencyCondition(
               telemetry: telemetry,
               prediction30m: pred30m,
-              config: emergencyConfig,
-            ) &&
-            !await emergencyService.isWithinCooldown()) {
-          await emergencyService.dispatchEmergencySms(
-            config: emergencyConfig,
+              config: cfg,
+            )) {
+          final fallbackBody =
+              EmergencyAlertService.buildDeterministicFallbackReport(
+            config: cfg,
             telemetry: telemetry,
             prediction30m: pred30m,
             sportEval: sportEval,
             alcoholContext: alcoholContext,
-            manualSos: false,
+          );
+          await HomeWidget.saveWidgetData<String>(
+            'bg_sos_report_body',
+            fallbackBody,
           );
         }
       } catch (e) {
-        debugPrint('Background emergency check skipped: ${e.runtimeType}');
+        debugPrint('Background emergency evaluation warning: ${e.runtimeType}');
       }
 
       // 5. Write pending & new SG/meal readings to Google Health Connect
@@ -137,7 +144,7 @@ void callbackDispatcher() {
         requestPermissionIfMissing: false,
       );
 
-      // 6. Refresh HomeWidget & persistent notification
+      // 6. Refresh HomeWidget & persistent notification (triggers native SOS check too)
       final sessionStatus = await careLinkService.getSessionStatus();
       await WidgetService.syncWidgetWithTelemetry(
         telemetry,
@@ -147,6 +154,7 @@ void callbackDispatcher() {
         range: range,
         careLinkReauthRequired:
             sessionStatus == CareLinkSessionStatus.reauthRequired,
+        skipMainActivityChannel: true,
       );
 
       await healthService.recordBackgroundSyncAttempt(

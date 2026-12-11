@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 import 'package:flutter/services.dart';
@@ -106,11 +107,61 @@ class AssistantChatMessage {
       );
 }
 
+class GeminiApiDiagnostics {
+  final int? lastHttpStatus;
+  final String? activeModel;
+  final String? lastErrorReason;
+  final DateTime? checkedAt;
+
+  const GeminiApiDiagnostics({
+    this.lastHttpStatus,
+    this.activeModel,
+    this.lastErrorReason,
+    this.checkedAt,
+  });
+
+  bool get isOk =>
+      lastHttpStatus == 200 &&
+      (lastErrorReason == null || lastErrorReason!.isEmpty);
+
+  Map<String, dynamic> toJson() => {
+        if (lastHttpStatus != null) 'lastHttpStatus': lastHttpStatus,
+        if (activeModel != null) 'activeModel': activeModel,
+        if (lastErrorReason != null)
+          'lastErrorReason': GeminiAssistantService.sanitizeError(
+            lastErrorReason!,
+          ),
+        if (checkedAt != null) 'checkedAt': checkedAt!.toUtc().toIso8601String(),
+      };
+
+  factory GeminiApiDiagnostics.fromJson(Map<String, dynamic> json) {
+    final rawErr = json['lastErrorReason']?.toString();
+    return GeminiApiDiagnostics(
+      lastHttpStatus: (json['lastHttpStatus'] as num?)?.toInt(),
+      activeModel: json['activeModel']?.toString(),
+      lastErrorReason:
+          rawErr != null ? GeminiAssistantService.sanitizeError(rawErr) : null,
+      checkedAt: DateTime.tryParse(json['checkedAt']?.toString() ?? ''),
+    );
+  }
+}
+
 class GeminiAssistantService {
   static const String secureKeyGeminiApiKey = 'gemini_api_key_secure_v1';
   static const String prefKeyChatHistory = 'assistant_chat_history_v1';
   static const String prefKeyLastProactiveTs = 'assistant_last_proactive_ts_ms';
   static const String prefKeyLastProactiveFp = 'assistant_last_proactive_fp';
+  static const String prefKeyKeyOrigin = 'assistant_key_origin_v1';
+  static const String prefKeyBundledKeyFp = 'assistant_bundled_key_fp_v1';
+  static const String prefKeyApiDiagnostics = 'assistant_gemini_diag_v1';
+
+  /// Primary model matches the official quickstart cURL (`gemini-flash-latest`),
+  /// with automatic fallback to `gemini-flash-lite-latest` on temporary 503 load spikes.
+  static const List<String> modelChain = [
+    'gemini-flash-latest',
+    'gemini-flash-lite-latest',
+  ];
+
   static const MethodChannel _bridgeChannel =
       MethodChannel('com.minimed.bridge/notifications');
 
@@ -154,45 +205,221 @@ class GeminiAssistantService {
         );
   }
 
-  /// Resolves the Gemini API key securely:
-  /// 1. Encrypted Android Keystore ([CredentialStore])
-  /// 2. `--dart-define=GEMINI_API_KEY`
-  /// 3. Local untracked `android/local.properties` via native BuildConfig bridge
-  Future<String?> loadApiKey() async {
-    final stored = (await _credentialStore.read(secureKeyGeminiApiKey))?.trim();
-    if (stored != null && stored.isNotEmpty) return stored;
-
-    if (_envApiKey.trim().isNotEmpty) {
-      final key = _envApiKey.trim();
-      await _credentialStore.write(secureKeyGeminiApiKey, key);
-      return key;
+  static String _fingerprintKey(String key) {
+    // Non-reversible FNV-1a 32-bit fingerprint used purely to detect bundled key rotation.
+    int hash = 0x811c9dc5;
+    for (final unit in key.codeUnits) {
+      hash ^= unit;
+      hash = (hash * 0x01000193) & 0xffffffff;
     }
+    return '${key.length}:${hash.toRadixString(16)}';
+  }
 
+  Future<String?> _resolveBundledOrEnvKey() async {
+    if (_envApiKey.trim().isNotEmpty) {
+      return _envApiKey.trim();
+    }
     try {
       final bundled = bundledKeyProvider != null
           ? await bundledKeyProvider!()
           : await _bridgeChannel.invokeMethod<String>('getBundledGeminiApiKey');
       final clean = bundled?.trim();
-      if (clean != null && clean.isNotEmpty) {
-        await _credentialStore.write(secureKeyGeminiApiKey, clean);
-        return clean;
-      }
+      if (clean != null && clean.isNotEmpty) return clean;
     } catch (_) {}
+    return null;
+  }
+
+  /// Resolves the Gemini API key securely:
+  /// 1. Automatically rotates `FlutterSecureStorage` when the local gitignored
+  ///    `android/local.properties` (`BuildConfig`) key changes (unless the user
+  ///    explicitly saved a manual override in the app UI).
+  /// 2. Encrypted Android Keystore ([CredentialStore])
+  /// 3. `--dart-define=GEMINI_API_KEY` or `android/local.properties`
+  Future<String?> loadApiKey() async {
+    final prefs = await _prefsProvider();
+    final origin = prefs?.getString(prefKeyKeyOrigin);
+    final stored = (await _credentialStore.read(secureKeyGeminiApiKey))?.trim();
+    final bundledClean = await _resolveBundledOrEnvKey();
+
+    if (bundledClean != null && bundledClean.isNotEmpty && origin != 'manual') {
+      final currentFp = _fingerprintKey(bundledClean);
+      final lastFp = prefs?.getString(prefKeyBundledKeyFp);
+      if (stored == null || stored.isEmpty || lastFp != currentFp) {
+        await _credentialStore.write(secureKeyGeminiApiKey, bundledClean);
+        await prefs?.setString(prefKeyBundledKeyFp, currentFp);
+        await prefs?.setString(prefKeyKeyOrigin, 'bundled');
+        return bundledClean;
+      }
+    }
+
+    if (stored != null && stored.isNotEmpty) return stored;
+
+    if (bundledClean != null && bundledClean.isNotEmpty) {
+      await _credentialStore.write(secureKeyGeminiApiKey, bundledClean);
+      await prefs?.setString(
+        prefKeyBundledKeyFp,
+        _fingerprintKey(bundledClean),
+      );
+      await prefs?.setString(prefKeyKeyOrigin, 'bundled');
+      return bundledClean;
+    }
 
     return null;
   }
 
   Future<void> saveApiKey(String rawKey) async {
     final clean = rawKey.trim();
+    final prefs = await _prefsProvider();
     if (clean.isEmpty) {
       await _credentialStore.delete(secureKeyGeminiApiKey);
+      await prefs?.remove(prefKeyKeyOrigin);
     } else {
       await _credentialStore.write(secureKeyGeminiApiKey, clean);
+      await prefs?.setString(prefKeyKeyOrigin, 'manual');
     }
   }
 
   Future<void> clearApiKey() async {
+    final prefs = await _prefsProvider();
     await _credentialStore.delete(secureKeyGeminiApiKey);
+    await prefs?.setString(prefKeyKeyOrigin, 'manual');
+    await prefs?.remove(prefKeyApiDiagnostics);
+  }
+
+  Future<GeminiApiDiagnostics?> loadDiagnostics() async {
+    final prefs = await _prefsProvider();
+    final raw = prefs?.getString(prefKeyApiDiagnostics);
+    if (raw == null || raw.isEmpty) return null;
+    try {
+      return GeminiApiDiagnostics.fromJson(
+        Map<String, dynamic>.from(jsonDecode(raw) as Map),
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _saveDiagnostics(GeminiApiDiagnostics diag) async {
+    final prefs = await _prefsProvider();
+    if (prefs == null) return;
+    await prefs.setString(prefKeyApiDiagnostics, jsonEncode(diag.toJson()));
+  }
+
+  static String _extractSanitizedApiError(int statusCode, String body) {
+    try {
+      final decoded = jsonDecode(body);
+      if (decoded is Map && decoded['error'] is Map) {
+        final err = decoded['error'] as Map;
+        final status = err['status']?.toString();
+        final msg = err['message']?.toString();
+        if (msg != null && msg.trim().isNotEmpty) {
+          final prefix =
+              (status != null && status.isNotEmpty) ? '$status: ' : '';
+          final full = sanitizeError('$prefix${msg.trim()}');
+          return full.length > 180 ? '${full.substring(0, 180)}…' : full;
+        }
+      }
+    } catch (_) {}
+    return 'Falha HTTP $statusCode ao contactar a API Gemini.';
+  }
+
+  /// Sends a `generateContent` request using the exact `generativelanguage.googleapis.com`
+  /// v1beta endpoint and `X-goog-api-key` header (never embedding the key in the URL),
+  /// recording sanitized HTTP status/reason diagnostics on every call.
+  Future<(String?, bool)> _executeGeminiGenerate({
+    required String payloadJson,
+    required Duration perAttemptTimeout,
+  }) async {
+    final apiKey = await loadApiKey();
+    if (apiKey == null || apiKey.isEmpty) {
+      await _saveDiagnostics(GeminiApiDiagnostics(
+        lastHttpStatus: null,
+        lastErrorReason: 'Nenhuma chave API configurada.',
+        checkedAt: _nowProvider(),
+      ));
+      return (null, false);
+    }
+
+    int? lastStatus;
+    String? lastReason;
+
+    for (final model in modelChain) {
+      final uri = Uri.parse(
+        'https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent',
+      );
+      try {
+        final resp = await _httpClient
+            .post(
+              uri,
+              headers: {
+                'Content-Type': 'application/json',
+                'X-goog-api-key': apiKey,
+              },
+              body: payloadJson,
+            )
+            .timeout(perAttemptTimeout);
+
+        if (resp.statusCode == 200) {
+          final decoded = jsonDecode(resp.body);
+          final text = _extractGeminiText(decoded);
+          if (text != null && text.trim().isNotEmpty) {
+            await _saveDiagnostics(GeminiApiDiagnostics(
+              lastHttpStatus: 200,
+              activeModel: model,
+              checkedAt: _nowProvider(),
+            ));
+            return (text.trim(), true);
+          }
+          lastStatus = 200;
+          lastReason = 'Resposta vazia recebida do modelo $model.';
+        } else {
+          lastStatus = resp.statusCode;
+          lastReason = _extractSanitizedApiError(resp.statusCode, resp.body);
+          if (resp.statusCode == 401 || resp.statusCode == 403) {
+            break;
+          }
+        }
+      } on TimeoutException {
+        lastReason = 'Tempo limite esgotado ($model).';
+      } catch (e) {
+        lastReason = sanitizeError('Erro de rede (${e.runtimeType}).');
+      }
+    }
+
+    await _saveDiagnostics(GeminiApiDiagnostics(
+      lastHttpStatus: lastStatus,
+      lastErrorReason:
+          sanitizeError(lastReason ?? 'Falha ao contactar a API Gemini.'),
+      checkedAt: _nowProvider(),
+    ));
+    return (null, false);
+  }
+
+  /// Performs an explicit live health check against the Gemini API and returns
+  /// sanitized HTTP status/model diagnostics for display in the key settings modal.
+  Future<GeminiApiDiagnostics> testApiConnection() async {
+    final payload = jsonEncode({
+      'contents': [
+        {
+          'parts': [
+            {'text': 'Responde apenas com: OK PT-PT'},
+          ],
+        },
+      ],
+      'generationConfig': {
+        'temperature': 0.1,
+        'maxOutputTokens': 32,
+      },
+    });
+    await _executeGeminiGenerate(
+      payloadJson: payload,
+      perAttemptTimeout: const Duration(seconds: 6),
+    );
+    return (await loadDiagnostics()) ??
+        GeminiApiDiagnostics(
+          lastErrorReason: 'Sem diagnóstico disponível.',
+          checkedAt: _nowProvider(),
+        );
   }
 
   Future<bool> hasApiKey() async {
@@ -537,13 +764,8 @@ class GeminiAssistantService {
   Future<(String?, bool)> generateFocusedReport({
     required String systemInstruction,
     required String prompt,
-    Duration timeout = const Duration(seconds: 7),
+    Duration timeout = const Duration(seconds: 4),
   }) async {
-    final apiKey = await loadApiKey();
-    if (apiKey == null || apiKey.isEmpty) {
-      return (null, false);
-    }
-
     final payload = jsonEncode({
       'systemInstruction': {
         'parts': [
@@ -560,39 +782,14 @@ class GeminiAssistantService {
       ],
       'generationConfig': {
         'temperature': 0.2,
-        'maxOutputTokens': 260,
+        'maxOutputTokens': 280,
       },
     });
 
-    final bool isCloudExpressKey = apiKey.startsWith('AQ.');
-    final endpoints = isCloudExpressKey
-        ? [
-            'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent?key=$apiKey',
-            'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$apiKey',
-          ]
-        : [
-            'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$apiKey',
-            'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent?key=$apiKey',
-          ];
-
-    for (final url in endpoints) {
-      try {
-        final resp = await _httpClient
-            .post(
-              Uri.parse(url),
-              headers: {'Content-Type': 'application/json; charset=utf-8'},
-              body: payload,
-            )
-            .timeout(timeout);
-        if (resp.statusCode == 200) {
-          final text = _extractGeminiText(jsonDecode(resp.body));
-          if (text != null && text.trim().isNotEmpty) {
-            return (text.trim(), true);
-          }
-        }
-      } catch (_) {}
-    }
-    return (null, false);
+    return _executeGeminiGenerate(
+      payloadJson: payload,
+      perAttemptTimeout: timeout,
+    );
   }
 
   /// Sends a conversational user message to Gemini enriched with full live
@@ -743,47 +940,14 @@ $contextBlock
       'contents': contents,
       'generationConfig': {
         'temperature': 0.35,
-        'maxOutputTokens': 380,
+        'maxOutputTokens': 420,
       },
     });
 
-    final bool isCloudExpressKey = apiKey.startsWith('AQ.');
-    final endpoints = isCloudExpressKey
-        ? [
-            'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent?key=$apiKey',
-            'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.0-flash:generateContent?key=$apiKey',
-            'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$apiKey',
-            'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=$apiKey',
-          ]
-        : [
-            'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$apiKey',
-            'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=$apiKey',
-            'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent?key=$apiKey',
-          ];
-
-    for (final url in endpoints) {
-      try {
-        final resp = await _httpClient
-            .post(
-              Uri.parse(url),
-              headers: {'Content-Type': 'application/json; charset=utf-8'},
-              body: payload,
-            )
-            .timeout(const Duration(seconds: 12));
-
-        if (resp.statusCode == 200) {
-          final decoded = jsonDecode(resp.body);
-          final text = _extractGeminiText(decoded);
-          if (text != null && text.trim().isNotEmpty) {
-            return (text.trim(), true);
-          }
-        }
-      } catch (_) {
-        // Try next endpoint or fall back locally
-      }
-    }
-
-    return (null, false);
+    return _executeGeminiGenerate(
+      payloadJson: payload,
+      perAttemptTimeout: const Duration(seconds: 6),
+    );
   }
 
   static String? _extractGeminiText(Object? decoded) {

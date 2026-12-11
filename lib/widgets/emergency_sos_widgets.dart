@@ -9,19 +9,18 @@ import '../services/telemetry_history_store.dart';
 import '../theme/app_theme.dart';
 import 'motion_widgets.dart';
 
-enum _SosFlowStage {
-  preSmsConfirm, // Brief grace period on manual SOS before sending SMS
-  waitingForResponse, // 10-minute escalation timer after alerting parents
-  sirenWarning, // 15-second max-volume siren before launching 112
-  ready112Voice, // 112 dialer opened + PT-PT AI Voice readout + bystander script
+/// Clean linear 4-stage emergency state machine:
+/// 1. [preWarning15s]: "Zé, estás consciente?" (15s) -> "ESTOU BEM — CANCELAR" | "Avisar pais agora"
+/// 2. [waitingParents10m]: Sends 1st SMS (+ GPS) to parents -> 10:00 countdown -> "ESTOU BEM — CANCELAR"
+/// 3. [siren15s]: 100% STREAM_ALARM siren + vibration (15s) -> "PARAR SIRENE — ESTOU BEM"
+/// 4. [escalated112Voice]: Sends 2nd urgent SMS (+ GPS), opens 112 dialer, speaks PT-PT AI Voice + giant script
+enum _SosStage {
+  preWarning15s,
+  waitingParents10m,
+  siren15s,
+  escalated112Voice,
 }
 
-/// Full 3-stage severe hypoglycemia emergency escalation modal:
-/// 1) Sends AI SMS report (+ GPS) to parents when sensor reads < 40 mg/dL (or manual SOS)
-/// 2) Waits [config.escalationWaitMinutes] (default 10 min) for user to cancel if conscious
-/// 3) Triggers [config.sirenWarningSeconds] (default 15s) MAX-VOLUME siren + vibration
-/// 4) Sends urgent 112 escalation SMS to parents, opens 112 dialer (1-tap), and reads
-///    the PSP/GNR -> INEM/CODU medical report + GPS aloud in PT-PT via Android TTS.
 Future<EmergencyDispatchResult?> showEmergencyCountdownDialog({
   required BuildContext context,
   required EmergencyAlertService emergencyService,
@@ -75,10 +74,10 @@ class _EmergencyEscalationDialog extends StatefulWidget {
 
 class _EmergencyEscalationDialogState
     extends State<_EmergencyEscalationDialog> {
-  late _SosFlowStage _stage;
+  _SosStage _stage = _SosStage.preWarning15s;
   late int _secondsLeft;
   Timer? _timer;
-  bool _isBusy = false;
+  bool _isSendingSms = false;
   bool _isVoiceSpeaking = false;
   EmergencyLocation? _location;
   String? _preparedReport;
@@ -89,6 +88,7 @@ class _EmergencyEscalationDialogState
   @override
   void initState() {
     super.initState();
+    _secondsLeft = widget.config.countdownSeconds;
     _voiceScript112 = EmergencyAlertService.build112VoiceScriptPt(
       config: widget.config,
       telemetry: widget.telemetry,
@@ -96,13 +96,12 @@ class _EmergencyEscalationDialogState
       sportEval: widget.sportEval,
       alcoholContext: widget.alcoholContext,
     );
-    _stage = _SosFlowStage.preSmsConfirm;
-    _secondsLeft = widget.config.countdownSeconds;
     unawaited(widget.emergencyService.setKeepScreenOn(true));
-    _bootstrapEmergency();
+    _startTimer();
+    _prepareReportAndLocation();
   }
 
-  Future<void> _bootstrapEmergency() async {
+  Future<void> _prepareReportAndLocation() async {
     final loc = await widget.emergencyService.fetchEmergencyLocation();
     if (!mounted) return;
     _location = loc;
@@ -129,10 +128,9 @@ class _EmergencyEscalationDialogState
       _preparedReport = text;
       _reportByGemini = byAi;
     });
-    _startStageTimer();
   }
 
-  void _startStageTimer() {
+  void _startTimer() {
     _timer?.cancel();
     _timer = Timer.periodic(const Duration(seconds: 1), (timer) {
       if (!mounted) {
@@ -141,33 +139,33 @@ class _EmergencyEscalationDialogState
       }
       if (_secondsLeft <= 1) {
         timer.cancel();
-        _advanceStage();
+        _onTimerExpired();
       } else {
         setState(() => _secondsLeft--);
       }
     });
   }
 
-  Future<void> _advanceStage() async {
+  Future<void> _onTimerExpired() async {
     switch (_stage) {
-      case _SosFlowStage.preSmsConfirm:
-        await _sendParentSmsAndStart10MinWait();
+      case _SosStage.preWarning15s:
+        await _notifyParentsAndStart10mWait();
         break;
-      case _SosFlowStage.waitingForResponse:
-        await _enterSirenStage();
+      case _SosStage.waitingParents10m:
+        await _startSiren15s();
         break;
-      case _SosFlowStage.sirenWarning:
-        await _enter112AndVoiceStage();
+      case _SosStage.siren15s:
+        await _escalateTo112AndVoice();
         break;
-      case _SosFlowStage.ready112Voice:
+      case _SosStage.escalated112Voice:
         break;
     }
   }
 
-  Future<void> _sendParentSmsAndStart10MinWait() async {
-    if (_isBusy) return;
+  Future<void> _notifyParentsAndStart10mWait() async {
+    if (_isSendingSms) return;
     _timer?.cancel();
-    setState(() => _isBusy = true);
+    setState(() => _isSendingSms = true);
 
     final res = await widget.emergencyService.dispatchEmergencySms(
       config: widget.config,
@@ -184,38 +182,38 @@ class _EmergencyEscalationDialogState
     if (!mounted) return;
     setState(() {
       _parentSmsResult = res;
-      _isBusy = false;
-      _stage = _SosFlowStage.waitingForResponse;
+      _isSendingSms = false;
+      _stage = _SosStage.waitingParents10m;
       _secondsLeft = widget.config.escalationWaitMinutes * 60;
     });
-    _startStageTimer();
+    _startTimer();
   }
 
-  Future<void> _enterSirenStage() async {
+  Future<void> _startSiren15s() async {
     _timer?.cancel();
     HapticFeedback.heavyImpact();
     setState(() {
-      _stage = _SosFlowStage.sirenWarning;
+      _stage = _SosStage.siren15s;
       _secondsLeft = widget.config.sirenWarningSeconds;
     });
     await widget.emergencyService.startEmergencySiren(
       durationSeconds: widget.config.sirenWarningSeconds,
     );
     if (!mounted) return;
-    _startStageTimer();
+    _startTimer();
   }
 
-  Future<void> _enter112AndVoiceStage() async {
+  Future<void> _escalateTo112AndVoice() async {
     _timer?.cancel();
     await widget.emergencyService.stopEmergencySiren();
     if (!mounted) return;
 
     setState(() {
-      _stage = _SosFlowStage.ready112Voice;
+      _stage = _SosStage.escalated112Voice;
       _secondsLeft = 0;
     });
 
-    // Send 2nd urgent escalation SMS to parents so they can ALSO call 112 with GPS
+    // 2nd urgent SMS with GPS to parents so they can call 112 remotely too
     unawaited(widget.emergencyService.dispatchEmergencySms(
       config: widget.config,
       telemetry: widget.telemetry,
@@ -227,17 +225,15 @@ class _EmergencyEscalationDialogState
       is112Escalation: true,
     ));
 
-    // Speak the 112 Portugal (PSP/GNR -> INEM/CODU) script aloud on max speaker volume
     if (widget.config.enableAiVoice112) {
       setState(() => _isVoiceSpeaking = true);
       unawaited(widget.emergencyService.speakEmergencyVoice(_voiceScript112));
     }
 
-    // Launch native 112 dialer (1-tap confirmation required by Android OS)
     await widget.emergencyService.dial112();
   }
 
-  Future<void> _cancelAllAndClose() async {
+  Future<void> _cancelAndClose() async {
     _timer?.cancel();
     await widget.emergencyService.stopEmergencySiren();
     await widget.emergencyService.stopEmergencyVoice();
@@ -266,32 +262,29 @@ class _EmergencyEscalationDialogState
   Widget build(BuildContext context) {
     final p = AppPalette.of(context);
     final tt = Theme.of(context).textTheme;
-    final targetsLabel = widget.config.activeContacts.isEmpty
+    final contactsStr = widget.config.activeContacts.isEmpty
         ? 'Sem contactos'
         : widget.config.activeContacts.map((c) => c.name).join(' e ');
 
-    final String headerTitle;
-    final String headerSubtitle;
+    final String titleText;
+    final String subtitleText;
     switch (_stage) {
-      case _SosFlowStage.preSmsConfirm:
-        headerTitle = '${widget.config.patientName}, estás consciente?';
-        headerSubtitle =
-            'SMS com GPS para $targetsLabel em ${_secondsLeft}s (depois espera ${widget.config.escalationWaitMinutes} min até 112)';
+      case _SosStage.preWarning15s:
+        titleText = '${widget.config.patientName}, estás consciente?';
+        subtitleText = 'SMS com GPS para $contactsStr em ${_secondsLeft}s';
         break;
-      case _SosFlowStage.waitingForResponse:
-        headerTitle = 'Pais avisados · Espera 112';
-        headerSubtitle =
+      case _SosStage.waitingParents10m:
+        titleText = 'Pais avisados · Espera 112';
+        subtitleText =
             'Sem resposta em ${_formatClock(_secondsLeft)} → Sirene ${widget.config.sirenWarningSeconds}s + 112';
         break;
-      case _SosFlowStage.sirenWarning:
-        headerTitle = 'SIRENE MÁXIMA (${_secondsLeft}s)';
-        headerSubtitle =
-            'A avisar à tua volta antes de abrir o 112 e ativar a Voz IA!';
+      case _SosStage.siren15s:
+        titleText = 'SIRENE MÁXIMA (${_secondsLeft}s)';
+        subtitleText = 'A preparar chamada ao 112 e Voz IA em alta voz!';
         break;
-      case _SosFlowStage.ready112Voice:
-        headerTitle = 'EMERGÊNCIA 112 ATIVA';
-        headerSubtitle =
-            'PSP/GNR → Encaminhar para INEM / CODU (Hipoglicemia severa)';
+      case _SosStage.escalated112Voice:
+        titleText = 'EMERGÊNCIA 112 — INEM / CODU';
+        subtitleText = widget.config.patientMedicalProfile;
         break;
     }
 
@@ -302,9 +295,9 @@ class _EmergencyEscalationDialogState
         borderRadius: BorderRadius.circular(28),
         side: BorderSide(
           color: p.hypoAlert.withValues(
-            alpha: _stage == _SosFlowStage.sirenWarning ? 1.0 : 0.65,
+            alpha: _stage == _SosStage.siren15s ? 1.0 : 0.65,
           ),
-          width: _stage == _SosFlowStage.sirenWarning ? 2.5 : 1.5,
+          width: _stage == _SosStage.siren15s ? 2.5 : 1.5,
         ),
       ),
       child: Padding(
@@ -323,7 +316,7 @@ class _EmergencyEscalationDialogState
                       shape: BoxShape.circle,
                     ),
                     child: Icon(
-                      _stage == _SosFlowStage.sirenWarning
+                      _stage == _SosStage.siren15s
                           ? Icons.campaign_rounded
                           : Icons.emergency_rounded,
                       color: p.hypoAlert,
@@ -336,12 +329,12 @@ class _EmergencyEscalationDialogState
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          headerTitle,
+                          titleText,
                           style: tt.titleLarge!.copyWith(color: p.hypoAlert),
                         ),
                         const SizedBox(height: 2),
                         Text(
-                          headerSubtitle,
+                          subtitleText,
                           style: tt.bodySmall!.copyWith(
                             color: p.hypoText,
                             fontWeight: FontWeight.w600,
@@ -354,21 +347,21 @@ class _EmergencyEscalationDialogState
               ),
               const SizedBox(height: 14),
 
-              // Big Countdown Display for Stages 1, 2, 3
-              if (_stage != _SosFlowStage.ready112Voice) ...[
+              // Big Countdown Box (Stages 1, 2, 3)
+              if (_stage != _SosStage.escalated112Voice) ...[
                 Container(
                   width: double.infinity,
                   padding: const EdgeInsets.symmetric(vertical: 14),
                   decoration: BoxDecoration(
                     color: p.hypoAlert.withValues(
-                      alpha: _stage == _SosFlowStage.sirenWarning ? 0.26 : 0.14,
+                      alpha: _stage == _SosStage.siren15s ? 0.26 : 0.14,
                     ),
                     borderRadius: BorderRadius.circular(18),
                   ),
                   child: Column(
                     children: [
                       Text(
-                        _stage == _SosFlowStage.waitingForResponse
+                        _stage == _SosStage.waitingParents10m
                             ? _formatClock(_secondsLeft)
                             : '${_secondsLeft}s',
                         style: tt.displayMedium!.copyWith(
@@ -379,11 +372,11 @@ class _EmergencyEscalationDialogState
                       ),
                       const SizedBox(height: 2),
                       Text(
-                        _stage == _SosFlowStage.preSmsConfirm
-                            ? 'Envio de SMS automático para $targetsLabel'
-                            : (_stage == _SosFlowStage.waitingForResponse
-                                ? 'Tempo restante até tocar sirene (${widget.config.sirenWarningSeconds}s) e abrir 112'
-                                : 'SIRENE NO VOLUME MÁXIMO — Toca em Cancelar se estás bem!'),
+                        _stage == _SosStage.preWarning15s
+                            ? 'A enviar SMS automático com GPS para $contactsStr'
+                            : (_stage == _SosStage.waitingParents10m
+                                ? 'Tempo até sirene altíssima (${widget.config.sirenWarningSeconds}s) e 112'
+                                : 'VOLUME 100% — Toca abaixo se estás consciente!'),
                         textAlign: TextAlign.center,
                         style: tt.labelSmall!.copyWith(
                           color: p.hypoText,
@@ -396,7 +389,7 @@ class _EmergencyEscalationDialogState
                 const SizedBox(height: 12),
               ],
 
-              // Parent SMS delivery confirmation banner once sent
+              // SMS Delivery Status Banner
               if (_parentSmsResult != null) ...[
                 Container(
                   width: double.infinity,
@@ -440,41 +433,40 @@ class _EmergencyEscalationDialogState
                 const SizedBox(height: 10),
               ],
 
-              // Stage 4: Bystander / 112 Operator Script Card (PSP/GNR -> INEM/CODU)
-              if (_stage == _SosFlowStage.ready112Voice) ...[
+              // Stage 4: Giant Bystander / 112 Script Card
+              if (_stage == _SosStage.escalated112Voice) ...[
                 Container(
                   width: double.infinity,
                   padding: const EdgeInsets.all(14),
                   decoration: BoxDecoration(
                     color: p.cardPrimary,
                     borderRadius: BorderRadius.circular(18),
-                    border: Border.all(color: p.hypoAlert, width: 1.5),
+                    border: Border.all(color: p.hypoAlert, width: 1.8),
                   ),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        '🗣️ GUIÃO PARA O 112 (PSP/GNR → INEM/CODU)',
+                        '🗣️ GUIÃO 112 (PSP/GNR → INEM / CODU)',
                         style: tt.labelMedium!.copyWith(
                           color: p.hypoAlert,
                           fontWeight: FontWeight.w800,
                         ),
                       ),
-                      const SizedBox(height: 6),
+                      const SizedBox(height: 8),
                       Text(
                         _voiceScript112,
-                        style: tt.bodySmall!.copyWith(
+                        style: tt.bodyMedium!.copyWith(
                           color: p.textPrimary,
-                          height: 1.4,
-                          fontWeight: FontWeight.w500,
+                          height: 1.42,
+                          fontWeight: FontWeight.w600,
                         ),
                       ),
                     ],
                   ),
                 ),
-                const SizedBox(height: 12),
+                const SizedBox(height: 14),
               ] else ...[
-                // Preview of SMS report + GPS
                 Container(
                   width: double.infinity,
                   padding: const EdgeInsets.all(12),
@@ -483,60 +475,35 @@ class _EmergencyEscalationDialogState
                     borderRadius: BorderRadius.circular(16),
                     border: Border.all(color: p.borderSubtle),
                   ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          Icon(
-                            Icons.auto_awesome_rounded,
-                            size: 14,
-                            color: p.accent,
-                          ),
-                          const SizedBox(width: 6),
-                          Text(
-                            _reportByGemini
-                                ? 'Relatório IA (Gemini) + GPS'
-                                : 'Relatório de emergência + GPS',
-                            style: tt.labelSmall!.copyWith(
-                              color: p.accent,
-                              fontWeight: FontWeight.w700,
-                            ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 6),
-                      Text(
-                        _preparedReport ?? 'A preparar relatório e GPS...',
-                        style: tt.bodySmall!.copyWith(
-                          color: p.textPrimary,
-                          height: 1.35,
-                        ),
-                      ),
-                    ],
+                  child: Text(
+                    _preparedReport ?? 'A obter localização GPS e relatório...',
+                    style: tt.bodySmall!.copyWith(
+                      color: p.textPrimary,
+                      height: 1.35,
+                    ),
                   ),
                 ),
                 const SizedBox(height: 14),
               ],
 
-              // Primary Cancel / Safe button (always prominent!)
+              // Giant Green Safe / Cancel Button (Always Primary)
               SizedBox(
                 width: double.infinity,
                 child: FilledButton.icon(
-                  onPressed: _cancelAllAndClose,
+                  onPressed: _cancelAndClose,
                   style: FilledButton.styleFrom(
                     backgroundColor: p.okGreen,
                     foregroundColor: Colors.black,
-                    padding: const EdgeInsets.symmetric(vertical: 14),
+                    padding: const EdgeInsets.symmetric(vertical: 15),
                     shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(16),
                     ),
                   ),
                   icon: const Icon(Icons.check_circle_rounded),
                   label: Text(
-                    _stage == _SosFlowStage.sirenWarning
+                    _stage == _SosStage.siren15s
                         ? 'PARAR SIRENE — ESTOU BEM'
-                        : 'Estou bem — Cancelar tudo',
+                        : 'ESTOU BEM — CANCELAR',
                     style: tt.labelLarge!.copyWith(
                       color: Colors.black,
                       fontWeight: FontWeight.w800,
@@ -546,34 +513,13 @@ class _EmergencyEscalationDialogState
               ),
               const SizedBox(height: 10),
 
-              // 112 Dialer button (1-tap)
-              SizedBox(
-                width: double.infinity,
-                child: FilledButton.icon(
-                  onPressed: () async {
-                    await widget.emergencyService.stopEmergencySiren();
-                    await widget.emergencyService.dial112();
-                  },
-                  style: FilledButton.styleFrom(
-                    backgroundColor: p.hypoAlert,
-                    foregroundColor: Colors.white,
-                    padding: const EdgeInsets.symmetric(vertical: 13),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(16),
-                    ),
-                  ),
-                  icon: const Icon(Icons.phone_in_talk_rounded),
-                  label: const Text('Ligar 112 agora (INEM / CODU)'),
-                ),
-              ),
-              const SizedBox(height: 8),
-
-              // Contextual secondary actions
-              if (_stage == _SosFlowStage.preSmsConfirm) ...[
+              // Secondary Stage-Specific Action
+              if (_stage == _SosStage.preWarning15s) ...[
                 SizedBox(
                   width: double.infinity,
                   child: OutlinedButton.icon(
-                    onPressed: _isBusy ? null : _sendParentSmsAndStart10MinWait,
+                    onPressed:
+                        _isSendingSms ? null : _notifyParentsAndStart10mWait,
                     style: OutlinedButton.styleFrom(
                       foregroundColor: p.hypoText,
                       side: BorderSide(
@@ -586,71 +532,15 @@ class _EmergencyEscalationDialogState
                     ),
                     icon: const Icon(Icons.sms_rounded, size: 18),
                     label: Text(
-                      _isBusy
-                          ? 'A enviar SMS...'
-                          : 'Enviar SMS aos pais AGORA',
+                      _isSendingSms ? 'A enviar SMS...' : 'Avisar pais agora',
                     ),
                   ),
                 ),
-              ] else if (_stage == _SosFlowStage.waitingForResponse) ...[
-                Row(
-                  children: [
-                    Expanded(
-                      child: OutlinedButton.icon(
-                        onPressed: _enterSirenStage,
-                        style: OutlinedButton.styleFrom(
-                          foregroundColor: p.hypoText,
-                          side: BorderSide(
-                            color: p.hypoAlert.withValues(alpha: 0.5),
-                          ),
-                          padding: const EdgeInsets.symmetric(vertical: 11),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(14),
-                          ),
-                        ),
-                        icon: const Icon(Icons.campaign_rounded, size: 17),
-                        label: const Text('Sirene 15s já'),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: OutlinedButton.icon(
-                        onPressed: () {
-                          setState(() => _isVoiceSpeaking = true);
-                          widget.emergencyService
-                              .speakEmergencyVoice(_voiceScript112);
-                        },
-                        style: OutlinedButton.styleFrom(
-                          foregroundColor: p.hypoText,
-                          side: BorderSide(
-                            color: p.hypoAlert.withValues(alpha: 0.5),
-                          ),
-                          padding: const EdgeInsets.symmetric(vertical: 11),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(14),
-                          ),
-                        ),
-                        icon: const Icon(Icons.record_voice_over_rounded,
-                            size: 17),
-                        label: const Text('Falar Voz IA'),
-                      ),
-                    ),
-                  ],
-                ),
-              ] else if (_stage == _SosFlowStage.ready112Voice) ...[
+              ] else if (_stage == _SosStage.waitingParents10m) ...[
                 SizedBox(
                   width: double.infinity,
                   child: OutlinedButton.icon(
-                    onPressed: () async {
-                      if (_isVoiceSpeaking) {
-                        await widget.emergencyService.stopEmergencyVoice();
-                        if (mounted) setState(() => _isVoiceSpeaking = false);
-                      } else {
-                        if (mounted) setState(() => _isVoiceSpeaking = true);
-                        await widget.emergencyService
-                            .speakEmergencyVoice(_voiceScript112);
-                      }
-                    },
+                    onPressed: _startSiren15s,
                     style: OutlinedButton.styleFrom(
                       foregroundColor: p.hypoText,
                       side: BorderSide(
@@ -661,17 +551,67 @@ class _EmergencyEscalationDialogState
                         borderRadius: BorderRadius.circular(16),
                       ),
                     ),
-                    icon: Icon(
-                      _isVoiceSpeaking
-                          ? Icons.volume_off_rounded
-                          : Icons.record_voice_over_rounded,
-                    ),
-                    label: Text(
-                      _isVoiceSpeaking
-                          ? 'Parar Voz IA em Alta Voz'
-                          : 'Repetir Voz IA (112 em Alta Voz)',
-                    ),
+                    icon: const Icon(Icons.campaign_rounded, size: 18),
+                    label: const Text('Avançar para sirene + 112 agora'),
                   ),
+                ),
+              ] else if (_stage == _SosStage.escalated112Voice) ...[
+                Row(
+                  children: [
+                    Expanded(
+                      child: FilledButton.icon(
+                        onPressed: () => widget.emergencyService.dial112(),
+                        style: FilledButton.styleFrom(
+                          backgroundColor: p.hypoAlert,
+                          foregroundColor: Colors.white,
+                          padding: const EdgeInsets.symmetric(vertical: 12),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(16),
+                          ),
+                        ),
+                        icon: const Icon(Icons.phone_in_talk_rounded, size: 18),
+                        label: const Text('Ligar 112'),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: () async {
+                          if (_isVoiceSpeaking) {
+                            await widget.emergencyService.stopEmergencyVoice();
+                            if (mounted) {
+                              setState(() => _isVoiceSpeaking = false);
+                            }
+                          } else {
+                            if (mounted) {
+                              setState(() => _isVoiceSpeaking = true);
+                            }
+                            await widget.emergencyService
+                                .speakEmergencyVoice(_voiceScript112);
+                          }
+                        },
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: p.hypoText,
+                          side: BorderSide(
+                            color: p.hypoAlert.withValues(alpha: 0.55),
+                          ),
+                          padding: const EdgeInsets.symmetric(vertical: 12),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(16),
+                          ),
+                        ),
+                        icon: Icon(
+                          _isVoiceSpeaking
+                              ? Icons.volume_off_rounded
+                              : Icons.record_voice_over_rounded,
+                          size: 18,
+                        ),
+                        label: Text(
+                          _isVoiceSpeaking ? 'Parar Voz' : 'Repetir Voz IA',
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ],
             ],
@@ -682,8 +622,10 @@ class _EmergencyEscalationDialogState
   }
 }
 
-/// Configuration modal for Emergency SOS contacts (Mãe / Pai), <40 threshold,
-/// 10-minute escalation timer, 15s siren test, PT-PT AI Voice test, GPS & SMS permissions.
+/// Simplified Config -> Emergência SOS modal:
+/// Top: SOS Automático switch, SMS & GPS permission pills, Contacts (Mãe & Pai),
+/// editable Medical Profile, and 3 safe test buttons (Sirene, Voz 112, Pré-ver SMS).
+/// Collapsible "Avançado": threshold & timing sliders/pills.
 Future<void> showEmergencySettingsSheet({
   required BuildContext context,
   required EmergencyAlertService emergencyService,
@@ -693,13 +635,13 @@ Future<void> showEmergencySettingsSheet({
   required SportEvaluationResult sportEval,
   AlcoholContext? alcoholContext,
   required Future<void> Function(EmergencyAlertConfig updated) onSaved,
-  required VoidCallback onTriggerManualSos,
 }) async {
   var config = currentConfig;
   var smsGranted = await emergencyService.isSendSmsPermissionGranted();
   var locGranted = await emergencyService.isLocationPermissionGranted();
   String? previewReport;
   bool isGeneratingPreview = false;
+  bool showAdvanced = false;
 
   if (!context.mounted) return;
   final rootPalette = AppPalette.of(context);
@@ -715,6 +657,8 @@ Future<void> showEmergencySettingsSheet({
       final p = AppPalette.of(ctx);
       final tt = Theme.of(ctx).textTheme;
       final nameCtrl = TextEditingController(text: config.patientName);
+      final profileCtrl =
+          TextEditingController(text: config.patientMedicalProfile);
 
       return StatefulBuilder(
         builder: (ctx, setModalState) {
@@ -835,167 +779,23 @@ Future<void> showEmergencySettingsSheet({
                         const SizedBox(width: 8),
                         Expanded(
                           child: Text(
-                            'Emergência SOS (SMS, Sirene & 112)',
+                            'Emergência SOS',
                             style: tt.titleLarge,
                           ),
                         ),
                       ],
                     ),
                     const SizedBox(height: 6),
-                    Text(
-                      'Fluxo automático abaixo de ${config.triggerThresholdMgDl} mg/dL (LOW): envia SMS IA com GPS aos pais → se não responderes em ${config.escalationWaitMinutes} min, toca sirene no máximo (${config.sirenWarningSeconds}s) → abre 112 e lê o relatório em PT-PT (PSP/GNR → INEM/CODU).',
-                      style: tt.bodySmall,
-                    ),
-                    const SizedBox(height: 14),
 
-                    // SMS + GPS Permissions Row
-                    Row(
-                      children: [
-                        Expanded(
-                          child: Container(
-                            padding: const EdgeInsets.all(11),
-                            decoration: BoxDecoration(
-                              color: smsGranted
-                                  ? p.cardSubtle
-                                  : p.hypoSurface,
-                              borderRadius: BorderRadius.circular(16),
-                              border: Border.all(
-                                color: smsGranted
-                                    ? p.borderSubtle
-                                    : p.hypoAlert.withValues(alpha: 0.5),
-                              ),
-                            ),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Row(
-                                  children: [
-                                    Icon(
-                                      smsGranted
-                                          ? Icons.sms_rounded
-                                          : Icons.sms_failed_rounded,
-                                      size: 16,
-                                      color: smsGranted
-                                          ? p.okGreen
-                                          : p.hypoAlert,
-                                    ),
-                                    const SizedBox(width: 6),
-                                    Text(
-                                      'SMS',
-                                      style: tt.labelLarge,
-                                    ),
-                                  ],
-                                ),
-                                const SizedBox(height: 4),
-                                Text(
-                                  smsGranted ? 'Autorizado' : 'Falta autorizar',
-                                  style: tt.labelSmall,
-                                ),
-                                if (!smsGranted) ...[
-                                  const SizedBox(height: 6),
-                                  FilledButton(
-                                    onPressed: () async {
-                                      await emergencyService
-                                          .requestSendSmsPermission();
-                                      await Future<void>.delayed(
-                                        const Duration(milliseconds: 500),
-                                      );
-                                      final ok = await emergencyService
-                                          .isSendSmsPermissionGranted();
-                                      setModalState(() => smsGranted = ok);
-                                    },
-                                    style: FilledButton.styleFrom(
-                                      backgroundColor: p.hypoAlert,
-                                      foregroundColor: Colors.white,
-                                      visualDensity: VisualDensity.compact,
-                                    ),
-                                    child: const Text('Autorizar'),
-                                  ),
-                                ],
-                              ],
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Container(
-                            padding: const EdgeInsets.all(11),
-                            decoration: BoxDecoration(
-                              color: locGranted
-                                  ? p.cardSubtle
-                                  : p.hyperSurface,
-                              borderRadius: BorderRadius.circular(16),
-                              border: Border.all(
-                                color: locGranted
-                                    ? p.borderSubtle
-                                    : p.hyperAlert.withValues(alpha: 0.5),
-                              ),
-                            ),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Row(
-                                  children: [
-                                    Icon(
-                                      locGranted
-                                          ? Icons.location_on_rounded
-                                          : Icons.location_off_rounded,
-                                      size: 16,
-                                      color: locGranted
-                                          ? p.okGreen
-                                          : p.hyperAlert,
-                                    ),
-                                    const SizedBox(width: 6),
-                                    Text(
-                                      'GPS',
-                                      style: tt.labelLarge,
-                                    ),
-                                  ],
-                                ),
-                                const SizedBox(height: 4),
-                                Text(
-                                  locGranted
-                                      ? 'Ativo p/ SMS & 112'
-                                      : 'Autorizar GPS',
-                                  style: tt.labelSmall,
-                                ),
-                                if (!locGranted) ...[
-                                  const SizedBox(height: 6),
-                                  FilledButton(
-                                    onPressed: () async {
-                                      await emergencyService
-                                          .requestLocationPermission();
-                                      await Future<void>.delayed(
-                                        const Duration(milliseconds: 500),
-                                      );
-                                      final ok = await emergencyService
-                                          .isLocationPermissionGranted();
-                                      setModalState(() => locGranted = ok);
-                                    },
-                                    style: FilledButton.styleFrom(
-                                      backgroundColor: p.accent,
-                                      foregroundColor: p.onAccent,
-                                      visualDensity: VisualDensity.compact,
-                                    ),
-                                    child: const Text('Autorizar'),
-                                  ),
-                                ],
-                              ],
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 12),
-
+                    // 1. SOS Automático Switch
                     SwitchListTile.adaptive(
                       contentPadding: EdgeInsets.zero,
                       title: Text(
-                        'Alerta automático em hipoglicemia severa',
+                        'SOS Automático (≤ ${config.triggerThresholdMgDl} mg/dL / LOW)',
                         style: tt.labelLarge,
                       ),
                       subtitle: Text(
-                        'Avisa os pais por SMS se ler ≤ ${config.triggerThresholdMgDl} mg/dL (LOW) e escala para 112 se não responderes',
+                        '${config.countdownSeconds}s pré-aviso → SMS pais (+GPS) → ${config.escalationWaitMinutes} min → sirene ${config.sirenWarningSeconds}s → 112 + Voz IA',
                         style: tt.labelSmall,
                       ),
                       value: config.autoSmsEnabled,
@@ -1003,103 +803,59 @@ Future<void> showEmergencySettingsSheet({
                         () => config = config.copyWith(autoSmsEnabled: v),
                       ),
                     ),
-
-                    SwitchListTile.adaptive(
-                      contentPadding: EdgeInsets.zero,
-                      title: Text(
-                        'Voz IA em alta voz para o 112 (PT-PT)',
-                        style: tt.labelLarge,
-                      ),
-                      subtitle: Text(
-                        'Lê em volume máximo os dados clínicos, GPS e pedido de transferência PSP/GNR → INEM/CODU',
-                        style: tt.labelSmall,
-                      ),
-                      value: config.enableAiVoice112,
-                      onChanged: (v) => setModalState(
-                        () => config = config.copyWith(enableAiVoice112: v),
-                      ),
-                    ),
                     const SizedBox(height: 8),
 
-                    TextField(
-                      controller: nameCtrl,
-                      decoration: const InputDecoration(
-                        labelText: 'Nome na mensagem e voz',
-                        border: OutlineInputBorder(),
-                        isDense: true,
-                      ),
-                      onChanged: (v) => config = config.copyWith(
-                        patientName: v.trim().isEmpty ? 'Zé' : v.trim(),
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-
-                    // Threshold slider (20..70 mg/dL, default 40)
+                    // 2. Permissions Status (SMS & GPS)
                     Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
-                        Text('Disparar abaixo de', style: tt.labelLarge),
-                        Text(
-                          '≤ ${config.triggerThresholdMgDl} mg/dL (ou LOW)',
-                          style: tt.labelLarge!.copyWith(color: p.hypoAlert),
+                        Expanded(
+                          child: _PermissionStatusBox(
+                            icon: smsGranted
+                                ? Icons.sms_rounded
+                                : Icons.sms_failed_rounded,
+                            label: 'SMS',
+                            granted: smsGranted,
+                            onAuthorize: () async {
+                              await emergencyService.requestSendSmsPermission();
+                              await Future<void>.delayed(
+                                const Duration(milliseconds: 500),
+                              );
+                              final ok = await emergencyService
+                                  .isSendSmsPermissionGranted();
+                              setModalState(() => smsGranted = ok);
+                            },
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: _PermissionStatusBox(
+                            icon: locGranted
+                                ? Icons.location_on_rounded
+                                : Icons.location_off_rounded,
+                            label: 'GPS',
+                            granted: locGranted,
+                            onAuthorize: () async {
+                              await emergencyService
+                                  .requestLocationPermission();
+                              await Future<void>.delayed(
+                                const Duration(milliseconds: 500),
+                              );
+                              final ok = await emergencyService
+                                  .isLocationPermissionGranted();
+                              setModalState(() => locGranted = ok);
+                            },
+                          ),
                         ),
                       ],
                     ),
-                    Slider(
-                      value: config.triggerThresholdMgDl.toDouble(),
-                      min: 20,
-                      max: 70,
-                      divisions: 25,
-                      activeColor: p.hypoAlert,
-                      label: '${config.triggerThresholdMgDl} mg/dL',
-                      onChanged: (v) => setModalState(
-                        () => config = config.copyWith(
-                          triggerThresholdMgDl: v.round(),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 6),
-
-                    Text('Espera sem resposta até sirene + 112',
-                        style: tt.labelLarge),
-                    const SizedBox(height: 6),
-                    AnimatedPillSelector<int>(
-                      options: const [1, 5, 10, 15],
-                      selected: const [1, 5, 10, 15]
-                              .contains(config.escalationWaitMinutes)
-                          ? config.escalationWaitMinutes
-                          : 10,
-                      expandEqually: true,
-                      labelBuilder: (m) => m == 1 ? '1m (teste)' : '$m min',
-                      onSelected: (m) => setModalState(
-                        () => config = config.copyWith(escalationWaitMinutes: m),
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-
-                    Text('Duração da sirene altíssima antes do 112',
-                        style: tt.labelLarge),
-                    const SizedBox(height: 6),
-                    AnimatedPillSelector<int>(
-                      options: const [10, 15, 20],
-                      selected: const [10, 15, 20]
-                              .contains(config.sirenWarningSeconds)
-                          ? config.sirenWarningSeconds
-                          : 15,
-                      expandEqually: true,
-                      labelBuilder: (s) => '${s}s',
-                      onSelected: (s) => setModalState(
-                        () => config = config.copyWith(sirenWarningSeconds: s),
-                      ),
-                    ),
                     const SizedBox(height: 14),
 
-                    // Contacts list
+                    // 3. Contacts (Mãe & Pai)
                     Row(
                       children: [
                         Expanded(
                           child: Text(
-                            'Contactos de emergência (SMS)',
+                            'Contactos (SMS + GPS)',
                             style: tt.titleMedium,
                           ),
                         ),
@@ -1111,9 +867,12 @@ Future<void> showEmergencySettingsSheet({
                       ],
                     ),
                     if (config.contacts.isEmpty)
-                      Text(
-                        'Nenhum contacto configurado.',
-                        style: tt.bodySmall,
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: Text(
+                          'Nenhum contacto configurado.',
+                          style: tt.bodySmall,
+                        ),
                       )
                     else
                       ...config.contacts.asMap().entries.map((entry) {
@@ -1149,31 +908,57 @@ Future<void> showEmergencySettingsSheet({
                           ),
                         );
                       }),
+                    const SizedBox(height: 8),
 
-                    const SizedBox(height: 10),
-                    // Quick Audio Tests (Siren 3s & PT-PT Voice 112)
+                    // 4. Editable Medical Profile (112 Script)
+                    TextField(
+                      controller: profileCtrl,
+                      maxLines: 2,
+                      decoration: const InputDecoration(
+                        labelText: 'Perfil médico (guião 112 / INEM)',
+                        hintText:
+                            'Homem de 18 anos, diabético tipo 1 e celíaco',
+                        border: OutlineInputBorder(),
+                        isDense: true,
+                      ),
+                      onChanged: (v) => config = config.copyWith(
+                        patientMedicalProfile: v.trim().isEmpty
+                            ? EmergencyAlertConfig.defaultMedicalProfilePt
+                            : v.trim(),
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+
+                    // 5. Three Safe Test Buttons (Sirene, Voz 112, Pré-ver SMS)
                     Row(
                       children: [
                         Expanded(
-                          child: OutlinedButton.icon(
-                            onPressed: () async {
-                              await emergencyService.startEmergencySiren(
-                                durationSeconds: 3,
-                              );
-                            },
-                            icon: const Icon(Icons.campaign_rounded, size: 17),
-                            label: const Text('Testar Sirene (3s)'),
+                          child: OutlinedButton(
+                            onPressed: () => emergencyService
+                                .startEmergencySiren(durationSeconds: 3),
+                            style: OutlinedButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(vertical: 10),
+                            ),
+                            child: const Text(
+                              'Testar Sirene',
+                              style: TextStyle(fontSize: 12),
+                            ),
                           ),
                         ),
-                        const SizedBox(width: 8),
+                        const SizedBox(width: 6),
                         Expanded(
-                          child: OutlinedButton.icon(
+                          child: OutlinedButton(
                             onPressed: () async {
                               final loc = await emergencyService
                                   .fetchEmergencyLocation();
                               final script =
                                   EmergencyAlertService.build112VoiceScriptPt(
-                                config: config,
+                                config: config.copyWith(
+                                  patientMedicalProfile:
+                                      profileCtrl.text.trim().isEmpty
+                                          ? config.patientMedicalProfile
+                                          : profileCtrl.text.trim(),
+                                ),
                                 telemetry: telemetry,
                                 prediction30m: prediction30m,
                                 sportEval: sportEval,
@@ -1183,20 +968,18 @@ Future<void> showEmergencySettingsSheet({
                               await emergencyService
                                   .speakEmergencyVoice(script);
                             },
-                            icon: const Icon(Icons.record_voice_over_rounded,
-                                size: 17),
-                            label: const Text('Testar Voz 112'),
+                            style: OutlinedButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(vertical: 10),
+                            ),
+                            child: const Text(
+                              'Testar Voz 112',
+                              style: TextStyle(fontSize: 12),
+                            ),
                           ),
                         ),
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-
-                    // Preview AI SMS + Manual SOS buttons
-                    Row(
-                      children: [
+                        const SizedBox(width: 6),
                         Expanded(
-                          child: OutlinedButton.icon(
+                          child: OutlinedButton(
                             onPressed: isGeneratingPreview
                                 ? null
                                 : () async {
@@ -1220,30 +1003,13 @@ Future<void> showEmergencySettingsSheet({
                                       isGeneratingPreview = false;
                                     });
                                   },
-                            icon: const Icon(Icons.auto_awesome_rounded,
-                                size: 17),
-                            label: Text(
-                              isGeneratingPreview
-                                  ? 'A gerar...'
-                                  : 'Pré-ver SMS',
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: OutlinedButton.icon(
-                            onPressed: () {
-                              Navigator.of(ctx).pop();
-                              onTriggerManualSos();
-                            },
                             style: OutlinedButton.styleFrom(
-                              foregroundColor: p.hypoAlert,
-                              side: BorderSide(
-                                color: p.hypoAlert.withValues(alpha: 0.55),
-                              ),
+                              padding: const EdgeInsets.symmetric(vertical: 10),
                             ),
-                            icon: const Icon(Icons.emergency_rounded, size: 17),
-                            label: const Text('Abrir SOS / 112'),
+                            child: Text(
+                              isGeneratingPreview ? 'A gerar...' : 'Pré-ver SMS',
+                              style: const TextStyle(fontSize: 12),
+                            ),
                           ),
                         ),
                       ],
@@ -1268,6 +1034,119 @@ Future<void> showEmergencySettingsSheet({
                         ),
                       ),
                     ],
+                    const SizedBox(height: 10),
+
+                    // 6. Collapsible "Avançado" Section
+                    InkWell(
+                      borderRadius: BorderRadius.circular(12),
+                      onTap: () =>
+                          setModalState(() => showAdvanced = !showAdvanced),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 8),
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.tune_rounded,
+                              size: 17,
+                              color: p.textSecondary,
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                'Avançado (tempos e limiar)',
+                                style: tt.labelLarge!.copyWith(
+                                  color: p.textSecondary,
+                                ),
+                              ),
+                            ),
+                            Icon(
+                              showAdvanced
+                                  ? Icons.expand_less_rounded
+                                  : Icons.expand_more_rounded,
+                              color: p.textSecondary,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    if (showAdvanced) ...[
+                      const SizedBox(height: 8),
+                      TextField(
+                        controller: nameCtrl,
+                        decoration: const InputDecoration(
+                          labelText: 'Nome na mensagem e voz',
+                          border: OutlineInputBorder(),
+                          isDense: true,
+                        ),
+                        onChanged: (v) => config = config.copyWith(
+                          patientName: v.trim().isEmpty ? 'Zé' : v.trim(),
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      SwitchListTile.adaptive(
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(
+                          'Voz IA em alta voz (PT-PT)',
+                          style: tt.labelMedium,
+                        ),
+                        value: config.enableAiVoice112,
+                        onChanged: (v) => setModalState(
+                          () => config = config.copyWith(enableAiVoice112: v),
+                        ),
+                      ),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Text('Limiar de disparo', style: tt.labelMedium),
+                          Text(
+                            '≤ ${config.triggerThresholdMgDl} mg/dL (ou LOW)',
+                            style: tt.labelMedium!.copyWith(color: p.hypoAlert),
+                          ),
+                        ],
+                      ),
+                      Slider(
+                        value: config.triggerThresholdMgDl.toDouble(),
+                        min: 20,
+                        max: 70,
+                        divisions: 25,
+                        activeColor: p.hypoAlert,
+                        onChanged: (v) => setModalState(
+                          () => config = config.copyWith(
+                            triggerThresholdMgDl: v.round(),
+                          ),
+                        ),
+                      ),
+                      Text('Espera até sirene + 112', style: tt.labelMedium),
+                      const SizedBox(height: 6),
+                      AnimatedPillSelector<int>(
+                        options: const [1, 5, 10, 15],
+                        selected: const [1, 5, 10, 15]
+                                .contains(config.escalationWaitMinutes)
+                            ? config.escalationWaitMinutes
+                            : 10,
+                        expandEqually: true,
+                        labelBuilder: (m) => m == 1 ? '1m (teste)' : '$m min',
+                        onSelected: (m) => setModalState(
+                          () =>
+                              config = config.copyWith(escalationWaitMinutes: m),
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      Text('Duração da sirene', style: tt.labelMedium),
+                      const SizedBox(height: 6),
+                      AnimatedPillSelector<int>(
+                        options: const [10, 15, 20],
+                        selected: const [10, 15, 20]
+                                .contains(config.sirenWarningSeconds)
+                            ? config.sirenWarningSeconds
+                            : 15,
+                        expandEqually: true,
+                        labelBuilder: (s) => '${s}s',
+                        onSelected: (s) => setModalState(
+                          () => config = config.copyWith(sirenWarningSeconds: s),
+                        ),
+                      ),
+                    ],
                     const SizedBox(height: 14),
 
                     SizedBox(
@@ -1280,6 +1159,9 @@ Future<void> showEmergencySettingsSheet({
                             patientName: nameCtrl.text.trim().isEmpty
                                 ? 'Zé'
                                 : nameCtrl.text.trim(),
+                            patientMedicalProfile: profileCtrl.text.trim().isEmpty
+                                ? EmergencyAlertConfig.defaultMedicalProfilePt
+                                : profileCtrl.text.trim(),
                           );
                           await onSaved(finalCfg);
                           if (ctx.mounted) Navigator.of(ctx).pop();
@@ -1304,4 +1186,66 @@ Future<void> showEmergencySettingsSheet({
       );
     },
   );
+}
+
+class _PermissionStatusBox extends StatelessWidget {
+  final IconData icon;
+  final String label;
+  final bool granted;
+  final VoidCallback onAuthorize;
+
+  const _PermissionStatusBox({
+    required this.icon,
+    required this.label,
+    required this.granted,
+    required this.onAuthorize,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final p = AppPalette.of(context);
+    final tt = Theme.of(context).textTheme;
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: granted ? p.cardSubtle : p.hypoSurface,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: granted ? p.borderSubtle : p.hypoAlert.withValues(alpha: 0.5),
+        ),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            icon,
+            size: 16,
+            color: granted ? p.okGreen : p.hypoAlert,
+          ),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text(
+              granted ? '$label ativo' : '$label pendente',
+              style: tt.labelSmall!.copyWith(
+                color: p.textPrimary,
+                fontWeight: FontWeight.w600,
+              ),
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+          if (!granted)
+            InkWell(
+              onTap: onAuthorize,
+              child: Text(
+                'Ativar',
+                style: tt.labelSmall!.copyWith(
+                  color: p.accent,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
 }

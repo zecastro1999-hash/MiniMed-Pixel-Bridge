@@ -545,4 +545,63 @@ void main() {
     expect(afterFail!.reauthRequired, isFalse);
     expect(afterFail.accessToken, rotatedJwt);
   });
+
+  test('Cached role & patientId skip redundant /users/me HTTP requests on subsequent refreshes',
+      () async {
+    final now = DateTime.utc(2026, 11, 17, 20, 0);
+    final validJwt = _makeJwt(
+      expEpochSeconds:
+          now.add(const Duration(hours: 2)).millisecondsSinceEpoch ~/ 1000,
+    );
+    int usersMeCalls = 0;
+    int displayMessageCalls = 0;
+
+    final client = MockClient((req) async {
+      final url = req.url.toString();
+      if (url.contains('discover/android')) {
+        return http.Response(jsonEncode(_sampleDiscoverResponse()), 200);
+      }
+      if (url.contains('sso_config')) {
+        return http.Response(jsonEncode(_sampleSsoConfig()), 200);
+      }
+      if (url.endsWith('/users/me')) {
+        usersMeCalls++;
+        return http.Response(jsonEncode({'role': 'PATIENT'}), 200);
+      }
+      if (url.endsWith('/display/message')) {
+        displayMessageCalls++;
+        return http.Response(
+          jsonEncode(_samplePatientMessageJson(sg: 120 + displayMessageCalls)),
+          200,
+        );
+      }
+      return http.Response('Not found', 404);
+    });
+
+    final store = InMemoryCredentialStore();
+    final service = CareLinkService(
+      httpClient: client,
+      credentialStore: store,
+      nowProvider: () => now,
+    );
+
+    await service.saveRawLoginData(jsonEncode({
+      'access_token': validJwt,
+      'refresh_token': 'ref_valid_cache',
+      'client_id': 'cid_cache',
+    }));
+
+    // 1st fetch queries /users/me once and caches role
+    final first = await service.fetchLatestTelemetry(throwOnError: true);
+    expect(first.sgValue, 121);
+    expect(usersMeCalls, 1);
+
+    // 2nd and 3rd fetches MUST skip /users/me completely!
+    final second = await service.fetchLatestTelemetry(throwOnError: true);
+    final third = await service.fetchLatestTelemetry(throwOnError: true);
+    expect(second.sgValue, 122);
+    expect(third.sgValue, 123);
+    expect(usersMeCalls, 1);
+    expect(displayMessageCalls, 3);
+  });
 }

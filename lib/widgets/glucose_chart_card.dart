@@ -1,11 +1,42 @@
 import 'dart:math' as math;
+
 import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
+
 import '../models/pump_telemetry.dart';
 import '../theme/app_theme.dart';
 import 'motion_widgets.dart';
+
+List<List<T>> _groupNearbyMarkers<T>(
+  List<T> markers,
+  DateTime Function(T marker) timestampOf,
+) {
+  const groupWindow = Duration(minutes: 20);
+  final groups = <List<T>>[];
+  for (final marker in markers) {
+    if (groups.isEmpty ||
+        timestampOf(marker).difference(timestampOf(groups.last.first)) >
+            groupWindow) {
+      groups.add([marker]);
+    } else {
+      groups.last.add(marker);
+    }
+  }
+  return groups;
+}
+
+DateTime _groupMidpoint<T>(
+  List<T> markers,
+  DateTime Function(T marker) timestampOf,
+) {
+  final first = timestampOf(markers.first);
+  final last = timestampOf(markers.last);
+  return first.add(
+    Duration(milliseconds: last.difference(first).inMilliseconds ~/ 2),
+  );
+}
 
 /// 120 Hz optimized, gap-aware smooth glucose curve with progressive draw reveal,
 /// subtle glow & gradient fill, manual fingerstick BG overlay, meal & bolus markers,
@@ -41,10 +72,11 @@ class GlucoseChartCard extends StatefulWidget {
     List<SgReading> readings, {
     Duration maxGap = defaultGapThreshold,
   }) {
-    final valid = readings
-        .where((r) => !r.hasSensorFault && r.sg >= 20 && r.sg <= 600)
-        .toList()
-      ..sort((a, b) => a.timestamp.compareTo(b.timestamp));
+    final valid =
+        readings
+            .where((r) => !r.hasSensorFault && r.sg >= 20 && r.sg <= 600)
+            .toList()
+          ..sort((a, b) => a.timestamp.compareTo(b.timestamp));
 
     if (valid.isEmpty) return const [];
 
@@ -99,8 +131,7 @@ class _GlucoseChartCardState extends State<GlucoseChartCard>
     super.didUpdateWidget(oldWidget);
     final hadData =
         oldWidget.sgHistory.isNotEmpty || oldWidget.bgMarkers.isNotEmpty;
-    final hasData =
-        widget.sgHistory.isNotEmpty || widget.bgMarkers.isNotEmpty;
+    final hasData = widget.sgHistory.isNotEmpty || widget.bgMarkers.isNotEmpty;
     final becameNonEmpty = !hadData && hasData;
     final windowChanged = oldWidget.chartHours != widget.chartHours;
     if ((becameNonEmpty || windowChanged) && hasData) {
@@ -121,54 +152,87 @@ class _GlucoseChartCardState extends State<GlucoseChartCard>
     final p = AppPalette.of(context);
     final tt = Theme.of(context).textTheme;
     final bool isDark = p.brightness == Brightness.dark;
-    final Color bgMeterColor =
-        isDark ? const Color(0xFF56D8E6) : const Color(0xFF007A87);
-    final Color bolusColor =
-        isDark ? const Color(0xFFB39DDB) : const Color(0xFF5E35B1);
+    final Color bgMeterColor = isDark
+        ? const Color(0xFF56D8E6)
+        : const Color(0xFF007A87);
+    final Color bolusColor = isDark
+        ? const Color(0xFFB39DDB)
+        : const Color(0xFF5E35B1);
 
     final cutoff = widget.asOf.subtract(Duration(hours: widget.chartHours));
-    final readings = widget.sgHistory
-        .where((r) =>
-            !r.hasSensorFault &&
-            r.sg >= 20 &&
-            r.sg <= 600 &&
-            !r.timestamp.isBefore(cutoff) &&
-            !r.timestamp.isAfter(widget.asOf.add(const Duration(minutes: 2))))
-        .toList()
-      ..sort((a, b) => a.timestamp.compareTo(b.timestamp));
+    final readings =
+        widget.sgHistory
+            .where(
+              (r) =>
+                  !r.hasSensorFault &&
+                  r.sg >= 20 &&
+                  r.sg <= 600 &&
+                  !r.timestamp.isBefore(cutoff) &&
+                  !r.timestamp.isAfter(
+                    widget.asOf.add(const Duration(minutes: 2)),
+                  ),
+            )
+            .toList()
+          ..sort((a, b) => a.timestamp.compareTo(b.timestamp));
 
     final segments = GlucoseChartCard.splitIntoContiguousSegments(readings);
     final bool hasGaps = segments.length > 1;
 
-    final windowBgMarkers = widget.bgMarkers
-        .where((b) =>
-            b.bgValue >= 20 &&
-            b.bgValue <= 600 &&
-            !b.timestamp.isBefore(cutoff) &&
-            !b.timestamp.isAfter(widget.asOf.add(const Duration(minutes: 2))))
-        .toList()
-      ..sort((a, b) => a.timestamp.compareTo(b.timestamp));
+    final windowBgMarkers =
+        widget.bgMarkers
+            .where(
+              (b) =>
+                  b.bgValue >= 20 &&
+                  b.bgValue <= 600 &&
+                  !b.timestamp.isBefore(cutoff) &&
+                  !b.timestamp.isAfter(
+                    widget.asOf.add(const Duration(minutes: 2)),
+                  ),
+            )
+            .toList()
+          ..sort((a, b) => a.timestamp.compareTo(b.timestamp));
 
-    final windowMeals = widget.mealMarkers
-        .where((m) =>
-            m.carbsGrams > 0 &&
-            !m.timestamp.isBefore(cutoff) &&
-            !m.timestamp.isAfter(widget.asOf.add(const Duration(minutes: 2))))
-        .toList()
-      ..sort((a, b) => a.timestamp.compareTo(b.timestamp));
+    final windowMeals =
+        widget.mealMarkers
+            .where(
+              (m) =>
+                  m.carbsGrams > 0 &&
+                  !m.timestamp.isBefore(cutoff) &&
+                  !m.timestamp.isAfter(
+                    widget.asOf.add(const Duration(minutes: 2)),
+                  ),
+            )
+            .toList()
+          ..sort((a, b) => a.timestamp.compareTo(b.timestamp));
 
-    final windowBoluses = widget.bolusMarkers
-        .where((b) =>
-            b.insulinUnits > 0 &&
-            !b.timestamp.isBefore(cutoff) &&
-            !b.timestamp.isAfter(widget.asOf.add(const Duration(minutes: 2))))
-        .toList()
-      ..sort((a, b) => a.timestamp.compareTo(b.timestamp));
+    final windowBoluses =
+        widget.bolusMarkers
+            .where(
+              (b) =>
+                  b.insulinUnits > 0 &&
+                  !b.timestamp.isBefore(cutoff) &&
+                  !b.timestamp.isAfter(
+                    widget.asOf.add(const Duration(minutes: 2)),
+                  ),
+            )
+            .toList()
+          ..sort((a, b) => a.timestamp.compareTo(b.timestamp));
 
     // Prefer manual/meal boluses on vertical lines so chart never crowds with auto-corrections
-    final chartBoluses = windowBoluses.where((b) => !b.isAutoCorrection).toList();
-    final visibleBolusLines =
-        chartBoluses.isNotEmpty ? chartBoluses : windowBoluses.take(6).toList();
+    final chartBoluses = windowBoluses
+        .where((b) => !b.isAutoCorrection)
+        .toList();
+    final visibleBolusLines = chartBoluses.isNotEmpty
+        ? chartBoluses
+        : windowBoluses.take(6).toList();
+    final mealGroups = _groupNearbyMarkers(
+      windowMeals,
+      (marker) => marker.timestamp,
+    );
+    final bolusGroups = _groupNearbyMarkers(
+      visibleBolusLines,
+      (marker) => marker.timestamp,
+    );
 
     final double maxX = widget.chartHours.toDouble();
     final bool hasAnyChartPoints =
@@ -210,12 +274,14 @@ class _GlucoseChartCardState extends State<GlucoseChartCard>
       math.max(240.0, widget.targetRange.highMgDl.toDouble() + 60.0),
       maxPlotY + 35.0,
     );
-    final double chartMaxY =
-        ((neededMaxY / 60.0).ceil() * 60.0).clamp(240.0, 420.0);
+    final double chartMaxY = ((neededMaxY / 60.0).ceil() * 60.0).clamp(
+      240.0,
+      420.0,
+    );
 
     final int lastSegmentIdx = segmentSpotLists.length - 1;
-    final double lastSpotX = (lastSegmentIdx >= 0 &&
-            segmentSpotLists[lastSegmentIdx].isNotEmpty)
+    final double lastSpotX =
+        (lastSegmentIdx >= 0 && segmentSpotLists[lastSegmentIdx].isNotEmpty)
         ? segmentSpotLists[lastSegmentIdx].last.x
         : -1.0;
 
@@ -310,9 +376,18 @@ class _GlucoseChartCardState extends State<GlucoseChartCard>
 
     // Vertical lines for Meals (top label) and Boluses (bottom label)
     final verticalLines = <VerticalLine>[
-      ...windowMeals.map((m) {
-        final x = (m.timestamp.difference(cutoff).inSeconds / 3600.0)
-            .clamp(0.0, maxX);
+      ...mealGroups.asMap().entries.map((entry) {
+        final index = entry.key;
+        final markers = entry.value;
+        final timestamp = _groupMidpoint(markers, (marker) => marker.timestamp);
+        final totalCarbs = markers.fold<double>(
+          0,
+          (total, marker) => total + marker.carbsGrams,
+        );
+        final x = (timestamp.difference(cutoff).inSeconds / 3600.0).clamp(
+          0.0,
+          maxX,
+        );
         return VerticalLine(
           x: x,
           color: p.accent.withValues(alpha: 0.28),
@@ -320,22 +395,31 @@ class _GlucoseChartCardState extends State<GlucoseChartCard>
           dashArray: [3, 5],
           label: VerticalLineLabel(
             show: true,
-            alignment: Alignment.topRight,
-            padding: const EdgeInsets.only(left: 4, top: 1),
+            alignment: x < maxX / 2 ? Alignment.topLeft : Alignment.topRight,
+            padding: EdgeInsets.only(left: 4, top: 8 + (index.isOdd ? 14 : 0)),
             style: tt.labelSmall!.copyWith(
               color: p.accent.withValues(alpha: 0.9),
               fontSize: 10,
               fontWeight: FontWeight.w700,
             ),
-            labelResolver: (_) => '${m.carbsGrams.round()}g',
+            labelResolver: (_) => '${totalCarbs.round()}g',
           ),
         );
       }),
-      ...visibleBolusLines.map((b) {
-        final x = (b.timestamp.difference(cutoff).inSeconds / 3600.0)
-            .clamp(0.0, maxX);
-        final unitsStr = b.insulinUnits
-            .toStringAsFixed(b.insulinUnits < 1 ? 2 : 1)
+      ...bolusGroups.asMap().entries.map((entry) {
+        final index = entry.key;
+        final markers = entry.value;
+        final timestamp = _groupMidpoint(markers, (marker) => marker.timestamp);
+        final totalUnits = markers.fold<double>(
+          0,
+          (total, marker) => total + marker.insulinUnits,
+        );
+        final x = (timestamp.difference(cutoff).inSeconds / 3600.0).clamp(
+          0.0,
+          maxX,
+        );
+        final unitsStr = totalUnits
+            .toStringAsFixed(totalUnits < 1 ? 2 : 1)
             .replaceAll('.', ',');
         return VerticalLine(
           x: x,
@@ -344,8 +428,13 @@ class _GlucoseChartCardState extends State<GlucoseChartCard>
           dashArray: [2, 3],
           label: VerticalLineLabel(
             show: true,
-            alignment: Alignment.bottomRight,
-            padding: const EdgeInsets.only(left: 4, bottom: 2),
+            alignment: x < maxX / 2
+                ? Alignment.bottomLeft
+                : Alignment.bottomRight,
+            padding: EdgeInsets.only(
+              left: 4,
+              bottom: 8 + (index.isOdd ? 14 : 0),
+            ),
             style: tt.labelSmall!.copyWith(
               color: bolusColor,
               fontSize: 10,
@@ -374,8 +463,8 @@ class _GlucoseChartCardState extends State<GlucoseChartCard>
                       !hasAnyChartPoints
                           ? 'Sem registos nas últimas ${widget.chartHours}h'
                           : hasGaps
-                              ? 'Últimas ${widget.chartHours}h · lacunas sem sensor omitidas'
-                              : 'Últimas ${widget.chartHours}h · arrasta para inspecionar',
+                          ? 'Últimas ${widget.chartHours}h · lacunas sem sensor omitidas'
+                          : 'Últimas ${widget.chartHours}h · arrasta para inspecionar',
                       style: tt.labelSmall,
                     ),
                   ],
@@ -461,8 +550,7 @@ class _GlucoseChartCardState extends State<GlucoseChartCard>
                               final spots = response?.lineBarSpots;
                               if (spots != null && spots.isNotEmpty) {
                                 final s = spots.first;
-                                final key =
-                                    s.barIndex * 10000 + s.spotIndex;
+                                final key = s.barIndex * 10000 + s.spotIndex;
                                 if (_lastHapticKey != key) {
                                   _lastHapticKey = key;
                                   HapticFeedback.selectionClick();
@@ -473,10 +561,12 @@ class _GlucoseChartCardState extends State<GlucoseChartCard>
                               }
                             },
                             getTouchedSpotIndicator: (barData, spotIndexes) {
-                              final isBgBar = bgBarIndex != null &&
+                              final isBgBar =
+                                  bgBarIndex != null &&
                                   lineBars.indexOf(barData) == bgBarIndex;
-                              final dotColor =
-                                  isBgBar ? bgMeterColor : p.chartLine;
+                              final dotColor = isBgBar
+                                  ? bgMeterColor
+                                  : p.chartLine;
                               return spotIndexes.map((idx) {
                                 return TouchedSpotIndicatorData(
                                   FlLine(
@@ -486,13 +576,14 @@ class _GlucoseChartCardState extends State<GlucoseChartCard>
                                   ),
                                   FlDotData(
                                     show: true,
-                                    getDotPainter: (spot, percent, bar, index) =>
-                                        FlDotCirclePainter(
-                                      radius: 6.2,
-                                      color: dotColor,
-                                      strokeWidth: 2.8,
-                                      strokeColor: p.cardPrimary,
-                                    ),
+                                    getDotPainter:
+                                        (spot, percent, bar, index) =>
+                                            FlDotCirclePainter(
+                                              radius: 6.2,
+                                              color: dotColor,
+                                              strokeWidth: 2.8,
+                                              strokeColor: p.cardPrimary,
+                                            ),
                                   ),
                                 );
                               }).toList();
@@ -525,7 +616,7 @@ class _GlucoseChartCardState extends State<GlucoseChartCard>
                                       tt.labelLarge!.copyWith(
                                         color: bgMeterColor,
                                         fontFeatures: const [
-                                          FontFeature.tabularFigures()
+                                          FontFeature.tabularFigures(),
                                         ],
                                       ),
                                       children: [
@@ -547,12 +638,13 @@ class _GlucoseChartCardState extends State<GlucoseChartCard>
                                           segmentReadingLists[barSpot.barIndex]
                                               .length) {
                                     exactReading =
-                                        segmentReadingLists[barSpot.barIndex]
-                                            [barSpot.spotIndex];
+                                        segmentReadingLists[barSpot
+                                            .barIndex][barSpot.spotIndex];
                                   }
                                   final sgVal =
                                       exactReading?.sg ?? barSpot.y.round();
-                                  final exactTime = exactReading?.timestamp ??
+                                  final exactTime =
+                                      exactReading?.timestamp ??
                                       cutoff.add(
                                         Duration(
                                           minutes: (barSpot.x * 60).round(),
@@ -560,24 +652,22 @@ class _GlucoseChartCardState extends State<GlucoseChartCard>
                                       );
                                   final Color sgTint =
                                       sgVal < widget.targetRange.lowMgDl
-                                          ? p.hypoAlert
-                                          : (sgVal >
-                                                  widget.targetRange.highMgDl
-                                              ? p.hyperAlert
-                                              : p.textPrimary);
+                                      ? p.hypoAlert
+                                      : (sgVal > widget.targetRange.highMgDl
+                                            ? p.hyperAlert
+                                            : p.textPrimary);
                                   final String zoneLabel =
                                       sgVal < widget.targetRange.lowMgDl
-                                          ? 'Abaixo'
-                                          : (sgVal >
-                                                  widget.targetRange.highMgDl
-                                              ? 'Acima'
-                                              : 'No alvo');
+                                      ? 'Abaixo'
+                                      : (sgVal > widget.targetRange.highMgDl
+                                            ? 'Acima'
+                                            : 'No alvo');
                                   return LineTooltipItem(
                                     '$sgVal mg/dL\n',
                                     tt.labelLarge!.copyWith(
                                       color: sgTint,
                                       fontFeatures: const [
-                                        FontFeature.tabularFigures()
+                                        FontFeature.tabularFigures(),
                                       ],
                                     ),
                                     children: [
@@ -649,7 +739,7 @@ class _GlucoseChartCardState extends State<GlucoseChartCard>
                                       textAlign: TextAlign.right,
                                       style: tt.labelSmall!.copyWith(
                                         fontFeatures: const [
-                                          FontFeature.tabularFigures()
+                                          FontFeature.tabularFigures(),
                                         ],
                                       ),
                                     ),
@@ -661,8 +751,10 @@ class _GlucoseChartCardState extends State<GlucoseChartCard>
                               sideTitles: SideTitles(
                                 showTitles: true,
                                 reservedSize: 24,
-                                interval:
-                                    (widget.chartHours / 4).clamp(0.75, 6.0),
+                                interval: (widget.chartHours / 4).clamp(
+                                  0.75,
+                                  6.0,
+                                ),
                                 getTitlesWidget: (val, _) {
                                   final t = cutoff.add(
                                     Duration(minutes: (val * 60).round()),
@@ -673,7 +765,7 @@ class _GlucoseChartCardState extends State<GlucoseChartCard>
                                       DateFormat('HH:mm').format(t.toLocal()),
                                       style: tt.labelSmall!.copyWith(
                                         fontFeatures: const [
-                                          FontFeature.tabularFigures()
+                                          FontFeature.tabularFigures(),
                                         ],
                                       ),
                                     ),
@@ -727,10 +819,7 @@ class _LegendDot extends StatelessWidget {
         Container(
           width: 8,
           height: 8,
-          decoration: BoxDecoration(
-            color: color,
-            shape: BoxShape.circle,
-          ),
+          decoration: BoxDecoration(color: color, shape: BoxShape.circle),
         ),
         const SizedBox(width: 5),
         Text(label, style: tt.labelSmall),

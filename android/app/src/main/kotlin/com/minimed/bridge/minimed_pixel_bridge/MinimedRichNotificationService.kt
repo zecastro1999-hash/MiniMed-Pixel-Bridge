@@ -91,6 +91,22 @@ object MinimedRichNotificationService {
         val sensorAlertTitle = prefs.getString("sensor_alert_title", null)?.trim()
             ?.takeIf { it.isNotEmpty() }
             ?: prefs.getString("sensor_warning_text", null)?.trim()?.takeIf { it.isNotEmpty() }
+        val sensorAlertCode = prefs.getString("sensor_alert_code", null)?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: prefs.getString("sensor_warning_code", null)?.trim()?.takeIf { it.isNotEmpty() }
+        val sensorAlertTsMs = prefs.getString("sensor_alert_ts_ms", null)?.toLongOrNull()
+            ?: prefs.getLong("sensor_warning_ts", 0L).takeIf { it > 0L }
+        val bgSosBody = prefs.getString("bg_sos_report_body", null)?.trim()
+            ?.takeIf { it.isNotEmpty() }
+
+        maybeTriggerNativeBackgroundSos(
+            context = context,
+            sgValue = sgInt,
+            readingTimestampMs = readingTsMs,
+            sensorAlertCode = sensorAlertCode,
+            sensorAlertTimestampMs = sensorAlertTsMs,
+            customReportBody = bgSosBody
+        )
 
         val content = buildNotificationContent(
             sgValue = sgInt,
@@ -188,12 +204,103 @@ object MinimedRichNotificationService {
         }
     }
 
-    fun showEmergencyAlarmNotification(context: Context, title: String, body: String) {
+    internal fun shouldTriggerNativeSos(
+        autoEnabled: Boolean,
+        sosThresholdMgDl: Int,
+        sgValue: Int?,
+        readingTimestampMs: Long?,
+        sensorAlertCode: String?,
+        sensorAlertTimestampMs: Long?,
+        lastNativeSosMs: Long,
+        nowMs: Long
+    ): Boolean {
+        if (!autoEnabled) return false
+        if (lastNativeSosMs > 0L && nowMs - lastNativeSosMs in 0 until 20 * 60_000L) {
+            return false
+        }
+        val maxStaleMs = STALE_THRESHOLD_MINUTES * 60_000L
+
+        if (sensorAlertCode == "SEVERE_LOW_SG") {
+            val alertTs = sensorAlertTimestampMs ?: readingTimestampMs
+            if (alertTs != null && alertTs > 0L && abs(nowMs - alertTs) <= maxStaleMs) {
+                return true
+            }
+        }
+
+        if (sgValue != null && sgValue in 20..sosThresholdMgDl) {
+            if (readingTimestampMs != null && readingTimestampMs > 0L &&
+                abs(nowMs - readingTimestampMs) <= maxStaleMs
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    fun maybeTriggerNativeBackgroundSos(
+        context: Context,
+        sgValue: Int?,
+        readingTimestampMs: Long?,
+        sensorAlertCode: String? = null,
+        sensorAlertTimestampMs: Long? = null,
+        customReportBody: String? = null
+    ) {
+        try {
+            val prefs = HomeWidgetPlugin.getData(context)
+            val autoEnabled = prefs.getString("sos_auto_enabled", "true") != "false"
+            val threshold = (prefs.getString("sos_threshold_mgdl", null)?.toIntOrNull() ?: 40)
+                .coerceIn(20, 75)
+            val lastSosMs = prefs.getLong("last_native_sos_alert_ms", 0L)
+            val nowMs = System.currentTimeMillis()
+
+            if (!shouldTriggerNativeSos(
+                    autoEnabled = autoEnabled,
+                    sosThresholdMgDl = threshold,
+                    sgValue = sgValue,
+                    readingTimestampMs = readingTimestampMs,
+                    sensorAlertCode = sensorAlertCode,
+                    sensorAlertTimestampMs = sensorAlertTimestampMs,
+                    lastNativeSosMs = lastSosMs,
+                    nowMs = nowMs
+                )
+            ) {
+                return
+            }
+
+            prefs.edit()
+                .putLong("last_native_sos_alert_ms", nowMs)
+                .remove("bg_sos_report_body")
+                .apply()
+
+            val sgLabel = if (sgValue != null && sgValue > 0) "$sgValue mg/dL" else "LOW (<40 mg/dL)"
+            val body = customReportBody
+                ?: "Hipoglicemia severa detetada ($sgLabel). Toca para abrir o fluxo de Emergência SOS (SMS pais + 112) ou cancelar se estiveres bem."
+
+            showEmergencyAlarmNotification(
+                context = context,
+                title = "🚨 HIPOGLICEMIA SEVERA ($sgLabel) — ABRIR SOS",
+                body = body,
+                autoOpenSos = true
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "maybeTriggerNativeBackgroundSos warning")
+        }
+    }
+
+    fun showEmergencyAlarmNotification(
+        context: Context,
+        title: String,
+        body: String,
+        autoOpenSos: Boolean = false
+    ) {
         if (!hasNotificationPermission(context)) return
         ensureEmergencyChannel(context)
 
         val launchIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            if (autoOpenSos) {
+                putExtra("auto_open_sos", true)
+            }
         }
         val launchPi = PendingIntent.getActivity(
             context,
@@ -219,11 +326,12 @@ object MinimedRichNotificationService {
             .setContentText(body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setContentIntent(launchPi)
+            .setFullScreenIntent(launchPi, true)
             .addAction(0, "Ligar 112", dial112Pi)
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setCategory(NotificationCompat.CATEGORY_ALARM)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .setAutoCancel(false)
+            .setAutoCancel(true)
 
         try {
             NotificationManagerCompat.from(context).notify(EMERGENCY_NOTIFICATION_ID, builder.build())

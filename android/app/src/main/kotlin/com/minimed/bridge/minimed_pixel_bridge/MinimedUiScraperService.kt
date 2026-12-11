@@ -175,6 +175,13 @@ class MinimedUiScraperService : AccessibilityService() {
         editor.apply()
 
         MinimedWidgetProvider.updateAllWidgets(applicationContext)
+        MinimedRichNotificationService.maybeTriggerNativeBackgroundSos(
+            context = applicationContext,
+            sgValue = sgValue,
+            readingTimestampMs = nowMs,
+            sensorAlertCode = sensorWarningCode,
+            sensorAlertTimestampMs = nowMs
+        )
 
         val payload = HashMap<String, Any?>()
         payload["eventType"] = "accessibility"
@@ -242,6 +249,9 @@ class MinimedUiScraperService : AccessibilityService() {
                     l.contains("insulina suspensa") || l.contains("suspend on low") ||
                     l.contains("insulin suspended") ->
                     return Triple("SUSPENDED_ON_LOW", "Insulina suspensa", false)
+                l.contains("abaixo de 40") || l.contains("below 40") ||
+                    l.contains("hipoglicemia grave") || l.contains("urgent low") ->
+                    return Triple("SEVERE_LOW_SG", "Abaixo de 40 mg/dL (LOW)", false)
             }
         }
         return Triple(null, null, false)

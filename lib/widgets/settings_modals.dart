@@ -716,7 +716,8 @@ Future<void> showGeminiApiKeySheet({
   required GeminiAssistantService assistantService,
   required Future<void> Function() onUpdated,
 }) async {
-  final hasKey = await assistantService.hasApiKey();
+  var hasKey = await assistantService.hasApiKey();
+  var diag = await assistantService.loadDiagnostics();
   final keyCtrl = TextEditingController();
   if (!context.mounted) return;
   final rootPalette = AppPalette.of(context);
@@ -729,77 +730,172 @@ Future<void> showGeminiApiKeySheet({
       borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
     ),
     builder: (ctx) {
-      final p = AppPalette.of(ctx);
-      final tt = Theme.of(ctx).textTheme;
+      var isTesting = false;
+      return StatefulBuilder(
+        builder: (ctx, setModalState) {
+          final p = AppPalette.of(ctx);
+          final tt = Theme.of(ctx).textTheme;
 
-      return Padding(
-        padding: EdgeInsets.only(
-          left: 20,
-          right: 20,
-          top: 22,
-          bottom: MediaQuery.of(ctx).viewInsets.bottom + 24,
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text('Chave API Google Gemini', style: tt.titleLarge),
-            const SizedBox(height: 6),
-            Text(
-              hasKey
-                  ? 'Uma chave API está guardada de forma cifrada no Keystore Android. Podes substituí-la ou removê-la abaixo.'
-                  : 'Insere a tua chave API Google Gemini para ativar respostas conversacionais contextuais (armazenada apenas de forma cifrada no dispositivo).',
-              style: tt.bodySmall,
+          return Padding(
+            padding: EdgeInsets.only(
+              left: 20,
+              right: 20,
+              top: 22,
+              bottom: MediaQuery.of(ctx).viewInsets.bottom + 24,
             ),
-            const SizedBox(height: 14),
-            TextField(
-              controller: keyCtrl,
-              obscureText: true,
-              style: TextStyle(color: p.textPrimary, fontSize: 13.5),
-              decoration: const InputDecoration(
-                labelText: 'Nova chave API Google Gemini',
-                hintText: 'AIza... ou AQ....',
-                border: OutlineInputBorder(),
-              ),
-            ),
-            const SizedBox(height: 16),
-            Row(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                if (hasKey)
-                  TextButton(
-                    onPressed: () async {
-                      await assistantService.clearApiKey();
-                      await onUpdated();
-                      if (ctx.mounted) Navigator.of(ctx).pop();
-                    },
-                    child: Text(
-                      'Remover chave',
-                      style: TextStyle(color: p.hypoAlert),
+                Text('Chave API Google Gemini', style: tt.titleLarge),
+                const SizedBox(height: 6),
+                Text(
+                  hasKey
+                      ? 'Chave API guardada de forma cifrada no Keystore Android (cabeçalho X-goog-api-key). Podes testar a ligação, substituí-la ou removê-la.'
+                      : 'Insere a tua chave API Google Gemini para ativar respostas conversacionais contextuais (armazenada apenas de forma cifrada no dispositivo).',
+                  style: tt.bodySmall,
+                ),
+                if (diag != null) ...[
+                  const SizedBox(height: 12),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 10,
+                    ),
+                    decoration: BoxDecoration(
+                      color: diag!.isOk ? p.cardHero : p.hypoSurface,
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(
+                        color: diag!.isOk
+                            ? p.okGreen.withValues(alpha: 0.45)
+                            : p.hypoAlert.withValues(alpha: 0.45),
+                      ),
+                    ),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Icon(
+                          diag!.isOk
+                              ? Icons.check_circle_rounded
+                              : Icons.error_outline_rounded,
+                          size: 18,
+                          color: diag!.isOk ? p.okGreen : p.hypoAlert,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            diag!.isOk
+                                ? 'Ligação ativa · HTTP 200 (${diag!.activeModel ?? "gemini-flash-latest"})'
+                                : 'HTTP ${diag!.lastHttpStatus ?? "Rede"}: ${diag!.lastErrorReason ?? "Falha na verificação"}',
+                            style: tt.labelMedium!.copyWith(
+                              color: diag!.isOk ? p.textPrimary : p.hypoText,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
                   ),
-                const Spacer(),
-                FilledButton(
-                  style: FilledButton.styleFrom(
-                    backgroundColor: p.accent,
-                    foregroundColor: p.onAccent,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(16),
-                    ),
+                ],
+                const SizedBox(height: 14),
+                TextField(
+                  controller: keyCtrl,
+                  obscureText: true,
+                  style: TextStyle(color: p.textPrimary, fontSize: 13.5),
+                  decoration: const InputDecoration(
+                    labelText: 'Nova chave API Google Gemini',
+                    hintText: 'AQ.... ou AIza...',
+                    border: OutlineInputBorder(),
                   ),
-                  onPressed: () async {
-                    final raw = keyCtrl.text.trim();
-                    if (raw.isNotEmpty) {
-                      await assistantService.saveApiKey(raw);
-                      await onUpdated();
-                    }
-                    if (ctx.mounted) Navigator.of(ctx).pop();
-                  },
-                  child: const Text('Guardar chave'),
+                ),
+                const SizedBox(height: 14),
+                Row(
+                  children: [
+                    if (hasKey)
+                      TextButton(
+                        onPressed: isTesting
+                            ? null
+                            : () async {
+                                await assistantService.clearApiKey();
+                                await onUpdated();
+                                if (ctx.mounted) Navigator.of(ctx).pop();
+                              },
+                        child: Text(
+                          'Remover',
+                          style: TextStyle(color: p.hypoAlert),
+                        ),
+                      ),
+                    const Spacer(),
+                    OutlinedButton.icon(
+                      onPressed: isTesting
+                          ? null
+                          : () async {
+                              setModalState(() => isTesting = true);
+                              final raw = keyCtrl.text.trim();
+                              if (raw.isNotEmpty) {
+                                await assistantService.saveApiKey(raw);
+                                keyCtrl.clear();
+                                hasKey = await assistantService.hasApiKey();
+                                await onUpdated();
+                              }
+                              final nextDiag =
+                                  await assistantService.testApiConnection();
+                              if (ctx.mounted) {
+                                setModalState(() {
+                                  diag = nextDiag;
+                                  isTesting = false;
+                                });
+                              }
+                            },
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: p.accent,
+                        side: BorderSide(color: p.borderSubtle),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(16),
+                        ),
+                      ),
+                      icon: isTesting
+                          ? SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: p.accent,
+                              ),
+                            )
+                          : const Icon(Icons.wifi_tethering_rounded, size: 16),
+                      label: Text(isTesting ? 'A testar...' : 'Testar'),
+                    ),
+                    const SizedBox(width: 8),
+                    FilledButton(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: p.accent,
+                        foregroundColor: p.onAccent,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(16),
+                        ),
+                      ),
+                      onPressed: isTesting
+                          ? null
+                          : () async {
+                              final raw = keyCtrl.text.trim();
+                              if (raw.isNotEmpty) {
+                                setModalState(() => isTesting = true);
+                                await assistantService.saveApiKey(raw);
+                                await assistantService.testApiConnection();
+                                await onUpdated();
+                              }
+                              if (ctx.mounted) Navigator.of(ctx).pop();
+                            },
+                      child: const Text('Guardar'),
+                    ),
+                  ],
                 ),
               ],
             ),
-          ],
-        ),
+          );
+        },
       );
     },
   );

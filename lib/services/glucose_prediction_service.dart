@@ -122,20 +122,37 @@ class GlucosePredictionService {
   }) {
     final now = asOf ?? DateTime.now();
 
+    // Slice ONLY the recent 55-minute window (via memoized binary search) instead
+    // of copying and re-sorting up to 9,500 readings from 30-day history.
+    final recentWindow = telemetry.validSgsInWindow(
+      const Duration(minutes: 55),
+      now: now,
+    );
+    final upperLimit = now.add(const Duration(minutes: 2));
+    final recentCutoff = now.subtract(const Duration(minutes: 55));
+
     final candidates = <SgReading>[
-      ...telemetry.sgHistory.where(
-        (r) =>
-            r.isValidAt(now) && !r.timestamp.isAfter(now.add(const Duration(minutes: 2))),
-      ),
-      if (telemetry.sgValue != null && telemetry.sgDateTime != null)
-        SgReading(
-          sg: telemetry.sgValue!,
-          timestamp: telemetry.sgDateTime!,
-          origin: telemetry.sgOrigin,
-        ),
+      for (final r in recentWindow)
+        if (r.isValidAt(now) && !r.timestamp.isAfter(upperLimit)) r,
     ];
 
-    candidates.sort((a, b) => a.timestamp.compareTo(b.timestamp));
+    if (telemetry.sgValue != null &&
+        telemetry.sgDateTime != null &&
+        !telemetry.sgDateTime!.isBefore(recentCutoff) &&
+        !telemetry.sgDateTime!.isAfter(upperLimit)) {
+      final livePoint = SgReading(
+        sg: telemetry.sgValue!,
+        timestamp: telemetry.sgDateTime!,
+        origin: telemetry.sgOrigin,
+      );
+      if (livePoint.isValidAt(now)) {
+        candidates.add(livePoint);
+      }
+    }
+
+    if (candidates.length > 1) {
+      candidates.sort((a, b) => a.timestamp.compareTo(b.timestamp));
+    }
 
     // Deduplicate near-identical timestamps cleanly
     final valid = <SgReading>[];

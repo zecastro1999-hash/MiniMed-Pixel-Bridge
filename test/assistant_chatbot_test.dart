@@ -85,12 +85,29 @@ void main() {
     expect(assessment.activeConditionsPt.any((c) => c.contains('Treino')), isTrue);
   });
 
-  test('GeminiAssistantService routes AQ. key to Vertex Express, redacts errors, and falls back offline', () async {
+  test('GeminiAssistantService uses X-goog-api-key header, auto-rotates bundled key, and records sanitized HTTP diagnostics', () async {
     final now = DateTime.utc(2026, 11, 18, 22, 0);
     String? requestedUrl;
+    String? headerApiKey;
+    int statusCodeToReturn = 200;
 
     final mockClient = MockClient((req) async {
       requestedUrl = req.url.toString();
+      headerApiKey =
+          req.headers['X-goog-api-key'] ?? req.headers['x-goog-api-key'];
+      if (statusCodeToReturn != 200) {
+        return http.Response(
+          jsonEncode({
+            'error': {
+              'code': statusCodeToReturn,
+              'status': 'PERMISSION_DENIED',
+              'message':
+                  'API key AQ.ROTATED_KEY_SAMPLE_99999 rejected for project',
+            },
+          }),
+          statusCodeToReturn,
+        );
+      }
       return http.Response(
         jsonEncode({
           'candidates': [
@@ -108,11 +125,18 @@ void main() {
     });
 
     final store = InMemoryCredentialStore();
+    // Pre-seed old bundled key in keystore to verify automatic rotation
+    await store.write(
+      GeminiAssistantService.secureKeyGeminiApiKey,
+      'AQ.OLD_STALE_KEY_00000',
+    );
+    var activeBundledKey = 'AQ.TEST_KEY_SAMPLE_12345';
+
     final service = GeminiAssistantService(
       httpClient: mockClient,
       credentialStore: store,
       nowProvider: () => now,
-      bundledKeyProvider: () async => 'AQ.TEST_KEY_SAMPLE_12345',
+      bundledKeyProvider: () async => activeBundledKey,
     );
 
     final telemetry = PumpTelemetry(
@@ -151,14 +175,33 @@ void main() {
       assessment: assessment,
     );
 
-    expect(requestedUrl, contains('aiplatform.googleapis.com'));
+    expect(
+      requestedUrl,
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent',
+    );
+    expect(requestedUrl!.contains('key='), isFalse);
+    expect(headerApiKey, 'AQ.TEST_KEY_SAMPLE_12345');
     expect(reply.poweredByGemini, isTrue);
     expect(reply.text, contains('15g'));
 
-    final sanitized = GeminiAssistantService.sanitizeError(
-      'POST https://aiplatform.googleapis.com/v1?key=AQ.TEST_KEY_SAMPLE_12345 failed',
+    final okDiag = await service.loadDiagnostics();
+    expect(okDiag, isNotNull);
+    expect(okDiag!.isOk, isTrue);
+    expect(okDiag.lastHttpStatus, 200);
+    expect(okDiag.activeModel, 'gemini-flash-latest');
+
+    // Rotate bundled key and simulate HTTP 403 -> verify auto-rotation + sanitized diagnostic
+    activeBundledKey = 'AQ.ROTATED_KEY_SAMPLE_99999';
+    statusCodeToReturn = 403;
+    final failDiag = await service.testApiConnection();
+    expect(headerApiKey, 'AQ.ROTATED_KEY_SAMPLE_99999');
+    expect(failDiag.isOk, isFalse);
+    expect(failDiag.lastHttpStatus, 403);
+    expect(failDiag.lastErrorReason, contains('PERMISSION_DENIED'));
+    expect(
+      failDiag.lastErrorReason!.contains('ROTATED_KEY_SAMPLE_99999'),
+      isFalse,
     );
-    expect(sanitized.contains('TEST_KEY_SAMPLE_12345'), isFalse);
   });
 
   test('Proactive warning enforces cooldown but immediately escalates to critical', () async {

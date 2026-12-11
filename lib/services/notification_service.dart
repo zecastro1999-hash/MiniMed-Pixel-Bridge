@@ -21,6 +21,8 @@ class InterceptedSgNotification {
   final String? manualBgTime;
   final bool manualBgIsCalibration;
   final SensorAlert? sensorAlert;
+  final bool? isInsulinSuspended;
+  final String? suspensionReason;
   final double? reservoirRemaining;
   final String? pumpBatteryLabel;
   final int? pumpBatteryPercent;
@@ -49,6 +51,8 @@ class InterceptedSgNotification {
     this.manualBgTime,
     this.manualBgIsCalibration = false,
     this.sensorAlert,
+    this.isInsulinSuspended,
+    this.suspensionReason,
     this.reservoirRemaining,
     this.pumpBatteryLabel,
     this.pumpBatteryPercent,
@@ -144,6 +148,21 @@ class NotificationService {
                 SensorAlert.fromNativeText(sensorWarningText, timestamp: dt) ??
                 SensorAlert.fromNativeText(rawCombined, timestamp: dt);
 
+        final lowerAll = '$rawCombined | $rawAccessibility'.toLowerCase();
+        final bool isSuspensionAlert =
+            sensorAlert?.code == 'SUSPENDED_BEFORE_LOW' ||
+                sensorAlert?.code == 'SUSPENDED_ON_LOW';
+        final bool isResumeText = lowerAll.contains('entrega retomada') ||
+            lowerAll.contains('insulina retomada') ||
+            lowerAll.contains('basal resumed') ||
+            lowerAll.contains('delivery resumed');
+        final bool? parsedSuspended = (map['isInsulinSuspended'] is bool)
+            ? map['isInsulinSuspended'] as bool
+            : (isSuspensionAlert ? true : (isResumeText ? false : null));
+        final String? parsedSuspensionReason =
+            map['suspensionReason']?.toString() ??
+                (isSuspensionAlert ? sensorAlert?.titlePt : null);
+
         _controller.add(
           InterceptedSgNotification(
             eventType: eventType,
@@ -161,6 +180,8 @@ class NotificationService {
             manualBgTime: manualBgTime,
             manualBgIsCalibration: manualBgIsCal,
             sensorAlert: sensorAlert,
+            isInsulinSuspended: parsedSuspended,
+            suspensionReason: parsedSuspensionReason,
             reservoirRemaining: reservoir,
             pumpBatteryLabel: pumpBattLabel,
             pumpBatteryPercent: pumpBattPct,
@@ -693,6 +714,22 @@ class NotificationService {
             ? base.pumpBatteryPercent
             : pumpBattPct;
 
+    SensorAlert? recentSuspensionAlert;
+    for (final a in mergedAlerts) {
+      if (a.code == 'SUSPENDED_BEFORE_LOW' || a.code == 'SUSPENDED_ON_LOW') {
+        final ageOk = a.timestamp == null ||
+            refNow.difference(a.timestamp!).abs() <= const Duration(minutes: 45);
+        if (ageOk) {
+          recentSuspensionAlert = a;
+          break;
+        }
+      }
+    }
+    final bool resolvedSuspended =
+        base.isInsulinSuspended || recentSuspensionAlert != null;
+    final String? resolvedSuspensionReason =
+        base.suspensionReason ?? recentSuspensionAlert?.titlePt;
+
     return base.copyWith(
       sgValue: resolvedSg,
       clearSgValue: resolvedSg == null,
@@ -706,6 +743,8 @@ class NotificationService {
       pumpBatteryLabel: base.pumpBatteryLabel ?? pumpBattLabel,
       sensorBatteryLabel: base.sensorBatteryLabel ?? sensorBatt,
       sensorDaysRemaining: base.sensorDaysRemaining ?? sensorDays,
+      isInsulinSuspended: resolvedSuspended,
+      suspensionReason: resolvedSuspensionReason,
       sensorAlerts: mergedAlerts,
       sgHistory: mergedHistory,
       mealMarkers: mergedMeals,

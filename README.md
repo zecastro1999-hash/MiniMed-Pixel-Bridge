@@ -2,7 +2,7 @@
 
 # 💧 MiniMed Pixel Bridge
 
-**Ponte de telemetria em tempo real para Medtronic MiniMed™ 780G, Google Health Connect, Fitbit, Widget Material You e Assistente Inteligente com Gemini AI.**
+**Ponte de telemetria em tempo real para Medtronic MiniMed™ 780G, Google Health Connect, Fitbit, Widget Material You, Assistente Inteligente Gemini AI e Sistema SOS 112.**
 
 ![Flutter](https://img.shields.io/badge/Flutter-3.x-02569B?style=for-the-badge&logo=flutter&logoColor=white)
 ![Android](https://img.shields.io/badge/Android-14%2B%20%7C%20Pixel-3DDC84?style=for-the-badge&logo=android&logoColor=black)
@@ -17,40 +17,41 @@
 ## ✨ Funcionalidades Principais
 
 ### 📊 Monitorização em Tempo Real (`Live`)
-- **Multi-fonte inteligente**: combina **CareLink Cloud (EU/US com OAuth2 automático)**, **xDrip+ local**, **NotificationListener** e **Accessibility Screen Reader** (da app MiniMed Mobile) com deduplicação por prioridade de origem.
+- **Multi-fonte inteligente**: combina **CareLink Cloud (EU/US com OAuth2 automático e cache de perfil)**, **xDrip+ local**, **NotificationListener** e **Accessibility Screen Reader** (da app MiniMed Mobile, incluindo estado de suspensão SmartGuard) com deduplicação por prioridade de origem.
 - **Gráfico de glicose suave e honesto**:
-  - Curva suavizada a 120 Hz com sombreado da zona-alvo (`70–180 mg/dL` configurável) e tooltips com hora exata.
+  - Curva suavizada a 120 Hz com sombreado da zona-alvo (`70–180 mg/dL` configurável) e tooltips dinâmicos sem corte.
   - **Quebra automática de lacunas (`> 15 min`)**: nunca inventa nem interpola valores quando o sensor falhou ou não existem leituras na bomba.
   - Sobreposição de **medições manuais do medidor (GS)**, **hidratos (g)** e **bólus (U)**.
 - **Avisos reais de sensor**: apresenta alertas claros para *Atualizar sensor*, *Mudar sensor*, *Sensor a aquecer*, *Calibração / GS necessária*, *Sinal do sensor perdido* e *Erro no sensor* — **excluindo automaticamente** leituras avariadas das médias e do gráfico.
-- **Previsão a 30 minutos consolidada**: regressão exponencialmente ponderada integrada no painel `Live` com o **Assistente de Descida** (aviso proativo, hidratos orientativos e acesso direto ao Assistente ou SOS quando necessário).
+- **Previsão a 30 minutos otimizada**: regressão exponencialmente ponderada sobre janela deslizante memoizada ($O(\log N + K)$) integrada no painel `Live` com o **Assistente de Descida**.
 
-### 🚨 Emergência SOS (Hipoglicemia Grave, SMS IA aos Pais & 112)
-- **Deteção de hipoglicemia grave / risco de desmaio**: dispara automaticamente quando a glicemia atinge o limiar configurado (20–70 mg/dL, predefinido em 54 mg/dL porque o sensor Guardian 4 tem piso físico nos 40 mg/dL / `LOW`), quando a bomba sinaliza `LOW / <40`, ou manualmente pelo botão **SOS** na barra superior.
-- **Contagem decrescente de consciência (*Dead-Man's Switch*)**: abre um aviso urgente (*"estás consciente?"*, 30/60/90 s) com opção de cancelar se estiveres bem.
-- **Relatório clínico gerado por Gemini AI via SMS**: se a contagem terminar sem resposta (ex.: desmaio) ou tocares em enviar agora, a IA gera um relatório claro (*"ATENÇÃO: Mensagem automatizada..."*) com glicemia, previsão 30 min, suspensão da bomba, IOB, exercício e álcool — com **fallback offline instantâneo** se não houver internet — e envia SMS via Android `SmsManager` aos contactos configurados (ex.: Mãe e Pai).
-- **Acesso 1-toque ao 112**: tanto no ecrã SOS como na notificação de alarme Android (o Android exige 1 toque no marcador nativo para chamadas de emergência ao `112`).
+### 🚨 Emergência SOS (Hipoglicemia Grave ≤ 40 mg/dL, SMS + GPS, Sirene & Voz IA 112)
+- **Regra única e rigorosa de disparo**: dispara automaticamente **apenas** quando a leitura real e atual (`≤ 15 min`) do sensor atinge **`≤ 40 mg/dL`** ou **`LOW` (`SEVERE_LOW_SG`)** — nunca por previsão de 30 minutos e nunca com alertas antigos em cache — ou manualmente pelo botão discreto **`SOS`** na barra superior.
+- **Máquina de estados linear em 4 etapas num único ecrã**:
+  1. **Pré-aviso (`15s`)**: *"Zé, estás consciente?"* com botão verde gigante **`ESTOU BEM — CANCELAR`** e atalho **`Avisar pais agora`**.
+  2. **1.º SMS + Espera (`10 min`)**: envia SMS automático (relatório clínico Gemini AI / fallback determinístico + link **Google Maps GPS**) aos contactos ativos (Mãe e Pai) e inicia contagem `10:00` com botão gigante de cancelamento.
+  3. **Sirene de Alarme (`15s`)**: ao fim de 10 minutos sem resposta, toca sirene nativa em `STREAM_ALARM` a 100% + vibração contínua durante 15 segundos para alertar quem estiver por perto (**`PARAR SIRENE — ESTOU BEM`**).
+  4. **Escalada `112` + Voz IA PT-PT**: envia **2.º SMS urgente com GPS** aos pais, abre o marcador nativo **`112`** e ativa **Voz IA (`TextToSpeech` PT-PT)** em alta voz com guião clínico no ecrã para encaminhamento imediato da PSP/GNR ao **INEM / CODU** (incluindo perfil médico editável, ex.: *homem de 18 anos, diabético tipo 1 e celíaco — não administrar glúten*).
+- **Deteção nativa em segundo plano**: tanto o `WorkManager` como os serviços nativos Kotlin (`MinimedNotificationListenerService` e `MinimedUiScraperService`) emitem notificação Android de emergência de máxima prioridade (`fullScreenIntent` + ação `Ligar 112`) mesmo com a app fechada.
 
 ### 🤖 Assistente Inteligente & Alertas Proativos de Descida (`Assistente`)
 - **Deteção automática de descidas que a bomba não trava sozinha**:
-  - Verifica continuamente se a glicose está a descer, se a **780G já suspendeu a insulina** (*Suspensão antes/por baixa*), a **insulina ativa (IOB)**, o **exercício físico (Fitbit / manual)** e o **Modo Álcool recente**.
-  - Envia automaticamente uma **mensagem de aviso no chat** + **notificação prioritária Android** com a **previsão a 30 min** e uma **sugestão orientativa de hidratos rápidos** (com reforço de hidratos lentos quando há álcool ou exercício).
-- **Chatbot conversacional com Google Gemini**: conhece todo o contexto em tempo real da bomba, sensor, Fitbit e álcool — com motor **offline determinístico** de reserva se não houver internet.
-- **Modo Álcool**: botão rápido para registar consumo recente (janela de vigilância de 16h), baixando o limiar de alerta contra hipoglicemias tardias.
+  - Avalia continuamente descida ativa + **suspensão SmartGuard**, **insulina ativa (IOB)**, **exercício físico (Fitbit / manual)** e **Modo Álcool recente**.
+  - Envia mensagem proativa no chat + notificação prioritária com **previsão a 30 min** e **sugestão orientativa de hidratos rápidos** (e lentos após estabilizar).
+- **Chatbot conversacional com Google Gemini (`X-goog-api-key`)**: usa `gemini-flash-latest` (com fallback automático para `gemini-flash-lite-latest` e diagnóstico HTTP sanitizado no modal da chave) + motor **offline determinístico** de reserva.
 
 ### 🏃 Modo Desporto & Fitbit (`Desporto`)
 - Lê treinos, frequência cardíaca, FC em repouso, calorias ativas, passos e sono via **Google Health Connect**.
-- Distingue **Treino em curso**, **Recuperação pós-treino (até 6h)** e **Sem treino**, além de controlo manual de sessão para quando o relógio só sincroniza no fim.
+- Distingue **Treino em curso**, **Recuperação pós-treino (até 6h)** e **Sem treino**, além de controlo manual de sessão.
 
 ### 📈 Métricas Clínicas (`Métricas`)
 - **Tempo no Alvo (TIR / TBR / TAR)** ponderado no tempo para **24 horas**, **7 dias** e **14 dias**, com cobertura de dados e cronómetro contínuo no alvo.
-- **HbA1c estimada (GMI) sempre a 30 dias**: lê invariavelmente os últimos **30 dias** de histórico válido (persistência local de 31 dias + backfill automático do Health Connect), excluindo falhas de sensor.
-- **Registos detalhados**: bólus recentes (manual, recomendado e autocorreção), hidratos/refeições, medições capilares do medidor (GS), desvio-padrão, CV% e Auto-Basal SmartGuard.
+- **HbA1c estimada (GMI) sempre a 30 dias**: lê invariavelmente os últimos **30 dias** de histórico válido (persistência compacta $O(N)$ de 31 dias + backfill do Health Connect), excluindo falhas de sensor.
+- **Registos detalhados**: bólus recentes, hidratos/refeições, medições capilares do medidor (GS), desvio-padrão, CV% e Auto-Basal SmartGuard.
 
 ### 🎨 Experiência Pixel, Widget & Notificação Contínua
-- **Arranque instantâneo em 2 fases**: abre de imediato com cache local e sincroniza CareLink/Health Connect em segundo plano com animações fluidas a 120 Hz.
-- **Material You (Dynamic Color)** no Android 12+ com tema clássico **Espresso** de baixa fadiga visual e tipografia `Inter`.
-- **Widget nativo Android** + **Notificação contínua silenciosa** com glicemia, seta, IOB, previsão validada a 30 min e alertas prioritários.
+- **Arranque instantâneo e atualização imediata**: atualiza a UI, o Widget Material You e a notificação contínua logo após a Fase 1 (CareLink) sem bloquear à espera do Health Connect.
+- **Widget nativo com limiares configuráveis**: respeita o intervalo-alvo personalizado (`target_low_mgdl` / `target_high_mgdl`, fallback `70–180 mg/dL`), preservado mesmo ao limpar a cache local.
 
 ---
 
@@ -58,39 +59,46 @@
 
 ```text
 lib/
-├── main.dart                         # Bootstrap paralelo instantâneo + WorkManager diferido
+├── main.dart                           # Bootstrap paralelo instantâneo + WorkManager diferido
 ├── models/
-│   └── pump_telemetry.dart           # Modelos SG, Bólus, Refeições, Medidor BG, SensorAlert, Suspensão
+│   └── pump_telemetry.dart             # Modelos SG (memoização O(log N)), Bólus, Refeições, GS, Alertas
 ├── screens/
-│   └── dashboard_screen.dart         # 5 separadores (Live, Desporto, Assistente, Métricas, Config)
+│   ├── dashboard_screen.dart           # Coordenador leve de estado, sincronização e navegação
+│   └── tabs/
+│       ├── live_tab.dart               # Aba Live (Hero SG, Gráfico 120Hz, Previsão 30m, Eventos 24h)
+│       ├── sport_tab.dart              # Aba Desporto (Risco glicémico, Treino manual, Fitbit 24h)
+│       ├── metrics_tab.dart            # Aba Métricas (TIR 24h/7d/14d, HbA1c 30d, Bólus/HC/GS, CV%)
+│       ├── config_tab.dart             # Aba Config (Tema, Diagnóstico Health Connect, Permissões, SOS)
+│       └── tab_shared_widgets.dart     # Grelhas de métricas e componentes partilhados entre abas
 ├── services/
-│   ├── carelink_service.dart         # OAuth2 auto-refresh (Auth0/MAG), parser v11/v13, xDrip+
-│   ├── emergency_alert_service.dart  # Emergência SOS: deteção hipo grave, relatório IA, SMS & 112
-│   ├── gemini_assistant_service.dart # Chatbot Gemini AI + deteção proativa de descida & hidratos
-│   ├── health_connect_service.dart   # Escrita BG/Nutrição com filas retry + leitura Fitbit & 30d BG
-│   ├── glucose_prediction_service.dart # Previsão 30 min conservadora + backtesting
-│   ├── sport_prediction_service.dart # Avaliação de exercício e recuperação pós-treino
-│   ├── time_in_range_service.dart    # TIR ponderado no tempo + streak contínuo
-│   ├── telemetry_history_store.dart  # Persistência 30d (SG, Bólus, Refeições, BG, Álcool, Treino)
-│   ├── notification_service.dart     # Bridge MethodChannel/EventChannel com Android nativo
-│   ├── background_service.dart       # Sincronização periódica WorkManager (15 min)
-│   └── widget_service.dart           # Sincronização com HomeWidget & notificação contínua
+│   ├── carelink_service.dart           # OAuth2 auto-refresh (Auth0/MAG), cache /users/me, parser v11/v13
+│   ├── emergency_alert_service.dart    # Regra SOS ≤ 40 mg/dL não-stale, SMS + GPS, Sirene & Guião 112
+│   ├── gemini_assistant_service.dart   # Gemini API (X-goog-api-key), diagnóstico HTTP e fallback local
+│   ├── health_connect_service.dart     # Escrita BG/Nutrição com filas retry + leitura Fitbit & 30d BG
+│   ├── glucose_prediction_service.dart # Previsão 30 min sobre janela recente de 55 min
+│   ├── sport_prediction_service.dart   # Avaliação de exercício ativo e recuperação pós-treino
+│   ├── time_in_range_service.dart      # TIR ponderado no tempo + streak contínuo
+│   ├── telemetry_history_store.dart    # Persistência compacta 31d (SG, Bólus, Refeições, GS, Álcool)
+│   ├── notification_service.dart       # Bridge MethodChannel/EventChannel + fusão de suspensão nativa
+│   ├── background_service.dart         # Sincronização WorkManager headless-safe + sinalização SOS nativa
+│   └── widget_service.dart             # Sincronização com HomeWidget & notificação contínua
 ├── theme/
-│   └── app_theme.dart                # Material You Dynamic Color + Espresso + Inter
+│   └── app_theme.dart                  # Material You Dynamic Color + Espresso + Inter
 └── widgets/
-    ├── assistant_chat_tab.dart       # Interface do Chatbot + Modo Álcool + contexto em tempo real
-    ├── emergency_sos_widgets.dart    # Modal de contagem SOS, configuração de contactos e 112
-    ├── glucose_chart_card.dart       # Gráfico smooth com quebra de lacunas e marcadores
-    ├── motion_widgets.dart           # Shimmer, ondas de loading, pulso live, transições 120 Hz
-    ├── settings_modals.dart          # Modais CareLink/xDrip+, Intervalo-alvo e Chave Gemini
-    └── tir_ring_painter.dart         # Anel TIR animado em CustomPainter
+    ├── assistant_chat_tab.dart         # Interface do Chatbot + Modo Álcool + contexto em tempo real
+    ├── emergency_sos_widgets.dart      # Máquina de estados SOS (15s -> 10m -> 15s -> 112) & Config SOS
+    ├── glucose_chart_card.dart         # Gráfico smooth com quebra de lacunas e tooltips dinâmicos
+    ├── motion_widgets.dart             # Shimmer, ondas de loading, pulso live, transições 120 Hz
+    ├── settings_modals.dart            # Modais CareLink/xDrip+, Intervalo-alvo e Chave Gemini (c/ teste)
+    └── tir_ring_painter.dart           # Anel TIR animado em CustomPainter
 
 android/app/src/main/kotlin/com/minimed/bridge/minimed_pixel_bridge/
-├── MainActivity.kt                   # Canais Flutter, permissões, file picker & BuildConfig bridge
-├── MinimedNotificationListenerService.kt # Listener de notificações MiniMed Mobile (EU/US)
-├── MinimedUiScraperService.kt        # AccessibilityService (SG, IOB, Bólus, Carbs, BG, Alertas)
-├── MinimedRichNotificationService.kt # Notificação contínua silenciosa + alertas proativos de descida
-└── MinimedWidgetProvider.kt          # AppWidgetProvider nativo Android
+├── MainActivity.kt                     # Canais Flutter, permissões, file picker & BuildConfig bridge
+├── EmergencyAudioHelper.kt             # Sirene STREAM_ALARM 100% + vibração, TTS PT-PT & GPS/Geocoder
+├── MinimedNotificationListenerService.kt # Listener MiniMed Mobile (EU/US) + deteção SOS nativa
+├── MinimedUiScraperService.kt          # AccessibilityService (SG, IOB, Bólus, HC, GS, Suspensão, SOS)
+├── MinimedRichNotificationService.kt   # Notificação contínua silenciosa + alarme SOS fullScreenIntent
+└── MinimedWidgetProvider.kt            # AppWidgetProvider nativo com limiares configuráveis
 ```
 
 ---
@@ -102,13 +110,12 @@ android/app/src/main/kotlin/com/minimed/bridge/minimed_pixel_bridge/
 - Android SDK (`compileSdk 36`, `minSdk 28`) & Java 17
 
 ### 2. Credenciais Locais (seguras e ignoradas pelo Git)
-- **CareLink EU/US**: gera o `logindata.json` com `carelink_carepartner_api_login.py` e importa-o diretamente na app em **Config → CareLink / xDrip+**. Os tokens são guardados de forma cifrada no Android Keystore (`FlutterSecureStorage`) e renovam automaticamente.
-- **Google Gemini API Key** (opcional para o Assistente AI — existe fallback local):
-  - Podes inserir a chave diretamente na app (**Assistente → ícone 🔑** ou **Config → Assistente Gemini**), ou
-  - Definir localmente em `android/local.properties` (ficheiro ignorado pelo Git):
+- **CareLink EU/US**: gera o `logindata.json` e importa-o na app em **Config → CareLink / xDrip+**. Os tokens ficam cifrados no Android Keystore (`FlutterSecureStorage`) e renovam automaticamente.
+- **Google Gemini API Key & Contactos Locais**:
+  - Podes gerir e testar a chave na app (**Config → Assistente Gemini → Testar**) e editar contactos em **Config → Emergência SOS**, ou
+  - Definir localmente em `android/local.properties` (ignorado pelo Git):
     ```properties
     gemini.api.key=A_TUA_CHAVE_AQUI
-    # Contactos de emergência pré-carregados opcionalmente (editáveis na app)
     emergency.mom.phone=+351XXXXXXXXX
     emergency.dad.phone=+351XXXXXXXXX
     ```
@@ -118,14 +125,14 @@ android/app/src/main/kotlin/com/minimed/bridge/minimed_pixel_bridge/
 # Instalar dependências
 flutter pub get
 
+# Análise estática Dart (0 erros / 0 avisos)
+dart analyze lib test
+
 # Correr todos os testes Flutter (unitários e widgets)
 flutter test
 
-# Análise estática Dart
-dart analyze lib test
-
 # Testes unitários Kotlin (Android)
-cd android && ./gradlew :app:testDebugUnitTest
+cd android && ./gradlew :app:testDebugUnitTest --no-daemon
 ```
 
 ---
@@ -134,4 +141,4 @@ cd android && ./gradlew :app:testDebugUnitTest
 > Esta aplicação é um projeto pessoal de apoio à visualização e análise de telemetria da **Medtronic MiniMed™ 780G**.
 > - **Não é um dispositivo médico certificado** e não substitui os alertas oficiais da bomba nem as orientações do teu endocrinologista.
 > - As previsões a 30 minutos e sugestões de hidratos do Assistente são **meramente orientativas**; confirma sempre com medição capilar (GS) em caso de sintomas ou falha do sensor.
-> - Nunca commites `logindata.json`, keystores ou chaves API no repositório Git.
+> - Nunca commites `logindata.json`, `local.properties`, números pessoais ou chaves API no repositório Git.

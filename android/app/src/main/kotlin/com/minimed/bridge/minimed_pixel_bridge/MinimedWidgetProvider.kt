@@ -2,7 +2,6 @@ package com.minimed.bridge.minimed_pixel_bridge
 
 import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
@@ -13,6 +12,96 @@ import es.antonborri.home_widget.HomeWidgetProvider
 import kotlin.math.abs
 
 class MinimedWidgetProvider : HomeWidgetProvider() {
+
+    internal data class WidgetPresentation(
+        val predLine: String,
+        val updatedColorHex: String,
+        val sgColorHex: String,
+        val predColorHex: String
+    )
+
+    companion object {
+        fun updateAllWidgets(context: Context) {
+            val intent = Intent(context, MinimedWidgetProvider::class.java).apply {
+                action = AppWidgetManager.ACTION_APPWIDGET_UPDATE
+                val ids = AppWidgetManager.getInstance(context).getAppWidgetIds(
+                    android.content.ComponentName(context, MinimedWidgetProvider::class.java)
+                )
+                putExtra(AppWidgetManager.EXTRA_APPWIDGET_IDS, ids)
+            }
+            context.sendBroadcast(intent)
+        }
+
+        internal fun evaluateWidgetPresentation(
+            sgInt: Int?,
+            trendCode: String,
+            ageLabel: String,
+            isStale: Boolean,
+            sensorAlertTitle: String?,
+            predValidated: Boolean,
+            predSg: Int?,
+            rawTargetLow: Int?,
+            rawTargetHigh: Int?
+        ): WidgetPresentation {
+            val targetLow = (rawTargetLow ?: 70).coerceIn(50, 120)
+            val rawHigh = (rawTargetHigh ?: 180).coerceIn(120, 300)
+            val targetHigh = maxOf(targetLow + 20, rawHigh)
+            val severeHigh = maxOf(250, targetHigh + 50)
+
+            val predLine = when {
+                !sensorAlertTitle.isNullOrBlank() -> "⚠️ $sensorAlertTitle"
+                sgInt == null || sgInt <= 0 -> "Previsão indisponível"
+                isStale -> "⚠️ Leitura desatualizada ($ageLabel)"
+                sgInt < 54 -> "⚠️ Alerta crítico: hipoglicemia grave"
+                sgInt < targetLow -> "⚠️ Atenção: glicose baixa (<$targetLow)"
+                trendCode == "DOWN_DOUBLE" || trendCode == "DOUBLE_DOWN" -> "⚠️ Glicose a descer rapidamente"
+                sgInt > severeHigh -> "⚠️ Atenção: glicose muito elevada"
+                sgInt > targetHigh -> "⚠️ Atenção: glicose acima do alvo (>$targetHigh)"
+                trendCode == "UP_DOUBLE" || trendCode == "DOUBLE_UP" -> "⚠️ Glicose a subir rapidamente"
+                predValidated && predSg != null -> "Em 30 min: $predSg mg/dL (estimativa)"
+                else -> "Previsão indisponível"
+            }
+
+            if (!sensorAlertTitle.isNullOrBlank() || isStale) {
+                return WidgetPresentation(
+                    predLine = predLine,
+                    updatedColorHex = "#FFFF8A80",
+                    sgColorHex = "#FFCBB19D",
+                    predColorHex = "#FFFF8A80"
+                )
+            }
+
+            if (sgInt != null && sgInt > 0) {
+                return when {
+                    sgInt < targetLow -> WidgetPresentation(
+                        predLine = predLine,
+                        updatedColorHex = "#FFCBB19D",
+                        sgColorHex = "#FFFF8A80",
+                        predColorHex = "#FFFF8A80"
+                    )
+                    sgInt > targetHigh -> WidgetPresentation(
+                        predLine = predLine,
+                        updatedColorHex = "#FFCBB19D",
+                        sgColorHex = "#FFFFCA80",
+                        predColorHex = "#FFFFCA80"
+                    )
+                    else -> WidgetPresentation(
+                        predLine = predLine,
+                        updatedColorHex = "#FFCBB19D",
+                        sgColorHex = "#FFF6EFEA",
+                        predColorHex = "#FFFFCCA7"
+                    )
+                }
+            }
+
+            return WidgetPresentation(
+                predLine = predLine,
+                updatedColorHex = "#FFCBB19D",
+                sgColorHex = "#FFCBB19D",
+                predColorHex = "#FFCBB19D"
+            )
+        }
+    }
 
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action == AppWidgetManager.ACTION_APPWIDGET_UPDATE) {
@@ -51,21 +140,20 @@ class MinimedWidgetProvider : HomeWidgetProvider() {
                 ?.takeIf { it.isNotEmpty() }
                 ?: widgetData.getString("sensor_warning_text", null)?.trim()?.takeIf { it.isNotEmpty() }
             val sensorInvalidatesSg = widgetData.getString("sensor_alert_invalidates_sg", "false") == "true"
-            val targetLow = (widgetData.getString("target_low_mgdl", null)?.toIntOrNull() ?: 70).coerceIn(50, 120)
-            val targetHigh = (widgetData.getString("target_high_mgdl", null)?.toIntOrNull() ?: 180).coerceIn(120, 300)
-            val severeHigh = maxOf(250, targetHigh + 50)
-            val predLine = when {
-                sensorAlertTitle != null -> "⚠️ $sensorAlertTitle"
-                sgInt == null || sgInt <= 0 -> "Previsão indisponível"
-                isStale -> "⚠️ Leitura desatualizada ($ageLabel)"
-                sgInt < 54 -> "⚠️ Alerta crítico: hipoglicemia grave"
-                sgInt < targetLow -> "⚠️ Atenção: glicose baixa"
-                trendCode == "DOWN_DOUBLE" || trendCode == "DOUBLE_DOWN" -> "⚠️ Glicose a descer rapidamente"
-                sgInt > severeHigh -> "⚠️ Atenção: glicose muito elevada"
-                trendCode == "UP_DOUBLE" || trendCode == "DOUBLE_UP" -> "⚠️ Glicose a subir rapidamente"
-                predValidated && predSg != null -> "Em 30 min: $predSg mg/dL (estimativa)"
-                else -> "Previsão indisponível"
-            }
+            val rawTargetLow = widgetData.getString("target_low_mgdl", null)?.toIntOrNull()
+            val rawTargetHigh = widgetData.getString("target_high_mgdl", null)?.toIntOrNull()
+
+            val presentation = evaluateWidgetPresentation(
+                sgInt = sgInt,
+                trendCode = trendCode,
+                ageLabel = ageLabel,
+                isStale = isStale,
+                sensorAlertTitle = sensorAlertTitle,
+                predValidated = predValidated,
+                predSg = predSg,
+                rawTargetLow = rawTargetLow,
+                rawTargetHigh = rawTargetHigh
+            )
             val iobDisplay = formatPortugueseDecimal(rawIob) ?: "-- U"
 
             views.setTextViewText(R.id.widget_title, "MiniMed 780G")
@@ -85,35 +173,13 @@ class MinimedWidgetProvider : HomeWidgetProvider() {
                 else if (isStale) "$trendDesc · antiga"
                 else trendDesc
             )
-            views.setTextViewText(R.id.widget_prediction_line, predLine)
+            views.setTextViewText(R.id.widget_prediction_line, presentation.predLine)
             views.setTextViewText(R.id.widget_tir_pill, "No alvo: $tirPercent · 24h")
             views.setTextViewText(R.id.widget_iob_pill, iobDisplay)
 
-            if (sensorAlertTitle != null || isStale) {
-                views.setTextColor(R.id.widget_updated, Color.parseColor("#FFFF8A80"))
-                views.setTextColor(R.id.widget_sg_value, Color.parseColor("#FFCBB19D"))
-                views.setTextColor(R.id.widget_prediction_line, Color.parseColor("#FFFF8A80"))
-            } else if (sgInt != null && sgInt > 0) {
-                views.setTextColor(R.id.widget_updated, Color.parseColor("#FFCBB19D"))
-                when {
-                    sgInt < targetLow -> {
-                        views.setTextColor(R.id.widget_sg_value, Color.parseColor("#FFFF8A80"))
-                        views.setTextColor(R.id.widget_prediction_line, Color.parseColor("#FFFF8A80"))
-                    }
-                    sgInt > severeHigh -> {
-                        views.setTextColor(R.id.widget_sg_value, Color.parseColor("#FFFFCA80"))
-                        views.setTextColor(R.id.widget_prediction_line, Color.parseColor("#FFFFCA80"))
-                    }
-                    else -> {
-                        views.setTextColor(R.id.widget_sg_value, Color.parseColor("#FFF6EFEA"))
-                        views.setTextColor(R.id.widget_prediction_line, Color.parseColor("#FFFFCCA7"))
-                    }
-                }
-            } else {
-                views.setTextColor(R.id.widget_updated, Color.parseColor("#FFCBB19D"))
-                views.setTextColor(R.id.widget_sg_value, Color.parseColor("#FFCBB19D"))
-                views.setTextColor(R.id.widget_prediction_line, Color.parseColor("#FFCBB19D"))
-            }
+            views.setTextColor(R.id.widget_updated, Color.parseColor(presentation.updatedColorHex))
+            views.setTextColor(R.id.widget_sg_value, Color.parseColor(presentation.sgColorHex))
+            views.setTextColor(R.id.widget_prediction_line, Color.parseColor(presentation.predColorHex))
 
             val launchIntent = Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -160,20 +226,6 @@ class MinimedWidgetProvider : HomeWidgetProvider() {
                 if (remMins == 0) "há ${hrs}h" else "há ${hrs}h ${remMins}m"
             }
         }
-        return Pair(if (stale) "$label · antiga" else label, stale)
-    }
-
-    companion object {
-        fun updateAllWidgets(context: Context) {
-            MinimedRichNotificationService.showOrUpdate(context)
-
-            val appWidgetManager = AppWidgetManager.getInstance(context)
-            val componentName = ComponentName(context, MinimedWidgetProvider::class.java)
-            val widgetIds = appWidgetManager.getAppWidgetIds(componentName)
-            if (widgetIds.isNotEmpty()) {
-                val prefs = HomeWidgetPlugin.getData(context)
-                MinimedWidgetProvider().onUpdate(context, appWidgetManager, widgetIds, prefs)
-            }
-        }
+        return Pair(label, stale)
     }
 }

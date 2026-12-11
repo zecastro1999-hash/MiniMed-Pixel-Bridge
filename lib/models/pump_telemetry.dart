@@ -863,31 +863,87 @@ class PumpTelemetry {
     return sorted.first;
   }
 
+  static final Expando<List<SgReading>> _sortedValidSgsMemo =
+      Expando<List<SgReading>>('PumpTelemetry._sortedValidSgs');
+
   List<SgReading> get _sortedValidSgs {
-    final valid = sgHistory
-        .where((r) => !r.hasSensorFault && r.sg >= 20 && r.sg <= 600)
-        .toList()
-      ..sort((a, b) => a.timestamp.compareTo(b.timestamp));
-    return valid;
+    final cached = _sortedValidSgsMemo[this];
+    if (cached != null) return cached;
+
+    final valid = <SgReading>[];
+    bool alreadySorted = true;
+    DateTime? prevTs;
+    for (final r in sgHistory) {
+      if (!r.hasSensorFault && r.sg >= 20 && r.sg <= 600) {
+        if (prevTs != null && r.timestamp.isBefore(prevTs)) {
+          alreadySorted = false;
+        }
+        prevTs = r.timestamp;
+        valid.add(r);
+      }
+    }
+    if (!alreadySorted) {
+      valid.sort((a, b) => a.timestamp.compareTo(b.timestamp));
+    }
+    final immutable = List<SgReading>.unmodifiable(valid);
+    _sortedValidSgsMemo[this] = immutable;
+    return immutable;
   }
 
   int get totalValidSgCount => _sortedValidSgs.length;
 
+  /// Slices valid readings in `[ref - window, ref + 5m]` in O(log N + K) time
+  /// using binary search on the memoized sorted timeline.
   List<SgReading> validSgsInWindow(Duration window, {DateTime? now}) {
+    final sorted = _sortedValidSgs;
+    if (sorted.isEmpty) return const [];
     final ref = now ?? DateTime.now();
     final cutoff = ref.subtract(window);
-    return _sortedValidSgs
-        .where((r) =>
-            !r.timestamp.isBefore(cutoff) &&
-            !r.timestamp.isAfter(ref.add(const Duration(minutes: 5))))
-        .toList();
+    final upper = ref.add(const Duration(minutes: 5));
+
+    int lo = 0;
+    int hi = sorted.length;
+    while (lo < hi) {
+      final mid = (lo + hi) >> 1;
+      if (sorted[mid].timestamp.isBefore(cutoff)) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    if (lo >= sorted.length) return const [];
+
+    int end = sorted.length;
+    while (end > lo && sorted[end - 1].timestamp.isAfter(upper)) {
+      end--;
+    }
+    if (end <= lo) return const [];
+    return sorted.sublist(lo, end);
+  }
+
+  static (double mean, double sd)? _computeMeanAndSd(List<SgReading> items) {
+    if (items.isEmpty) return null;
+    int sum = 0;
+    for (final r in items) {
+      sum += r.sg;
+    }
+    final mean = sum / items.length;
+    double sumSq = 0.0;
+    for (final r in items) {
+      final diff = r.sg - mean;
+      sumSq += diff * diff;
+    }
+    return (mean, math.sqrt(sumSq / items.length));
   }
 
   /// Mean glucose over [window], strictly excluding sensor error/malfunction points.
   double? meanGlucoseInWindow(Duration window, {DateTime? now}) {
     final items = validSgsInWindow(window, now: now);
     if (items.isEmpty) return null;
-    final sum = items.fold<int>(0, (acc, r) => acc + r.sg);
+    int sum = 0;
+    for (final r in items) {
+      sum += r.sg;
+    }
     return sum / items.length;
   }
 
@@ -908,22 +964,14 @@ class PumpTelemetry {
   }
 
   double? standardDeviationInWindow(Duration window, {DateTime? now}) {
-    final items = validSgsInWindow(window, now: now);
-    final mean = meanGlucoseInWindow(window, now: now);
-    if (items.isEmpty || mean == null) return null;
-    final variance = items.fold<double>(
-          0.0,
-          (acc, r) => acc + math.pow(r.sg - mean, 2).toDouble(),
-        ) /
-        items.length;
-    return math.sqrt(variance);
+    final stats = _computeMeanAndSd(validSgsInWindow(window, now: now));
+    return stats?.$2;
   }
 
   double? cvPercentInWindow(Duration window, {DateTime? now}) {
-    final sd = standardDeviationInWindow(window, now: now);
-    final mean = meanGlucoseInWindow(window, now: now);
-    if (sd == null || mean == null || mean <= 0) return null;
-    return (sd / mean) * 100.0;
+    final stats = _computeMeanAndSd(validSgsInWindow(window, now: now));
+    if (stats == null || stats.$1 <= 0) return null;
+    return (stats.$2 / stats.$1) * 100.0;
   }
 
   List<BolusMarker> bolusesInWindow(Duration window, {DateTime? now}) {
@@ -975,27 +1023,19 @@ class PumpTelemetry {
   double? get meanGlucose {
     final valid = _sortedValidSgs;
     if (valid.isEmpty) return null;
-    final sum = valid.fold<int>(0, (acc, r) => acc + r.sg);
+    int sum = 0;
+    for (final r in valid) {
+      sum += r.sg;
+    }
     return sum / valid.length;
   }
 
-  double? get standardDeviation {
-    final valid = _sortedValidSgs;
-    final mean = meanGlucose;
-    if (valid.isEmpty || mean == null) return null;
-    final variance = valid.fold<double>(
-          0.0,
-          (acc, r) => acc + math.pow(r.sg - mean, 2).toDouble(),
-        ) /
-        valid.length;
-    return math.sqrt(variance);
-  }
+  double? get standardDeviation => _computeMeanAndSd(_sortedValidSgs)?.$2;
 
   double? get cvPercent {
-    final sd = standardDeviation;
-    final mean = meanGlucose;
-    if (sd == null || mean == null || mean <= 0) return null;
-    return (sd / mean) * 100.0;
+    final stats = _computeMeanAndSd(_sortedValidSgs);
+    if (stats == null || stats.$1 <= 0) return null;
+    return (stats.$2 / stats.$1) * 100.0;
   }
 
   /// Estimated HbA1c % (GMI formula: 3.31 + 0.02392 * meanGlucoseMgDl).
@@ -1135,6 +1175,7 @@ class PumpTelemetry {
     String? systemStatusMessage,
     bool? isInsulinSuspended,
     String? suspensionReason,
+    bool clearSuspensionReason = false,
     List<SensorAlert>? sensorAlerts,
     List<SgReading>? sgHistory,
     List<MealMarker>? mealMarkers,
@@ -1164,7 +1205,8 @@ class PumpTelemetry {
       sensorState: sensorState ?? this.sensorState,
       systemStatusMessage: systemStatusMessage ?? this.systemStatusMessage,
       isInsulinSuspended: isInsulinSuspended ?? this.isInsulinSuspended,
-      suspensionReason: suspensionReason ?? this.suspensionReason,
+      suspensionReason:
+          clearSuspensionReason ? null : (suspensionReason ?? this.suspensionReason),
       sensorAlerts: sensorAlerts ?? this.sensorAlerts,
       sgHistory: sgHistory ?? this.sgHistory,
       mealMarkers: mealMarkers ?? this.mealMarkers,

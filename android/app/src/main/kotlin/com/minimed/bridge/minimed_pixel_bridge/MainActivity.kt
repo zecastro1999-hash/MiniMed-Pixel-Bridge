@@ -32,6 +32,25 @@ class MainActivity : FlutterFragmentActivity() {
     private val eventChannelName = "com.minimed.bridge/notification_stream"
     private val pickLoginJsonRequestCode = 9042
     private var pendingFilePickResult: MethodChannel.Result? = null
+    @Volatile
+    private var pendingAutoSosLaunch: Boolean = false
+
+    override fun onCreate(savedInstanceState: android.os.Bundle?) {
+        super.onCreate(savedInstanceState)
+        if (intent?.getBooleanExtra("auto_open_sos", false) == true) {
+            pendingAutoSosLaunch = true
+            intent?.removeExtra("auto_open_sos")
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra("auto_open_sos", false)) {
+            pendingAutoSosLaunch = true
+            intent.removeExtra("auto_open_sos")
+        }
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -302,8 +321,23 @@ class MainActivity : FlutterFragmentActivity() {
                         }
                         result.success(true)
                     }
+                    "consumePendingAutoSos" -> {
+                        val pending = pendingAutoSosLaunch
+                        pendingAutoSosLaunch = false
+                        result.success(pending)
+                    }
                     "clearLocalBridgeState" -> {
-                        HomeWidgetPlugin.getData(applicationContext).edit().clear().apply()
+                        val prefs = HomeWidgetPlugin.getData(applicationContext)
+                        val preservedLow = prefs.getString("target_low_mgdl", null)
+                        val preservedHigh = prefs.getString("target_high_mgdl", null)
+                        val preservedSosAuto = prefs.getString("sos_auto_enabled", null)
+                        val preservedSosThreshold = prefs.getString("sos_threshold_mgdl", null)
+                        val editor = prefs.edit().clear()
+                        if (preservedLow != null) editor.putString("target_low_mgdl", preservedLow)
+                        if (preservedHigh != null) editor.putString("target_high_mgdl", preservedHigh)
+                        if (preservedSosAuto != null) editor.putString("sos_auto_enabled", preservedSosAuto)
+                        if (preservedSosThreshold != null) editor.putString("sos_threshold_mgdl", preservedSosThreshold)
+                        editor.apply()
                         MinimedWidgetProvider.updateAllWidgets(applicationContext)
                         result.success(true)
                     }

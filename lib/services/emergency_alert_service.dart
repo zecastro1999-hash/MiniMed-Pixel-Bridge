@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'package:flutter/services.dart';
+import 'package:home_widget/home_widget.dart';
 import 'package:intl/intl.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/pump_telemetry.dart';
@@ -79,7 +80,11 @@ class EmergencyContact {
 }
 
 class EmergencyAlertConfig {
+  static const String defaultMedicalProfilePt =
+      'Homem de 18 anos, diabético tipo 1 e celíaco';
+
   final String patientName;
+  final String patientMedicalProfile;
   final bool autoSmsEnabled;
   final int triggerThresholdMgDl;
   final int countdownSeconds;
@@ -90,6 +95,7 @@ class EmergencyAlertConfig {
 
   const EmergencyAlertConfig({
     this.patientName = 'Zé',
+    this.patientMedicalProfile = defaultMedicalProfilePt,
     this.autoSmsEnabled = true,
     this.triggerThresholdMgDl = 40,
     this.countdownSeconds = 15,
@@ -105,6 +111,7 @@ class EmergencyAlertConfig {
 
   EmergencyAlertConfig copyWith({
     String? patientName,
+    String? patientMedicalProfile,
     bool? autoSmsEnabled,
     int? triggerThresholdMgDl,
     int? countdownSeconds,
@@ -115,6 +122,8 @@ class EmergencyAlertConfig {
   }) {
     return EmergencyAlertConfig(
       patientName: patientName ?? this.patientName,
+      patientMedicalProfile:
+          patientMedicalProfile ?? this.patientMedicalProfile,
       autoSmsEnabled: autoSmsEnabled ?? this.autoSmsEnabled,
       triggerThresholdMgDl:
           (triggerThresholdMgDl ?? this.triggerThresholdMgDl).clamp(20, 75),
@@ -131,6 +140,7 @@ class EmergencyAlertConfig {
 
   Map<String, dynamic> toJson() => {
         'patientName': patientName,
+        'patientMedicalProfile': patientMedicalProfile,
         'autoSmsEnabled': autoSmsEnabled,
         'triggerThresholdMgDl': triggerThresholdMgDl,
         'countdownSeconds': countdownSeconds,
@@ -145,6 +155,10 @@ class EmergencyAlertConfig {
         patientName: (json['patientName']?.toString().trim().isNotEmpty == true)
             ? json['patientName'].toString().trim()
             : 'Zé',
+        patientMedicalProfile:
+            (json['patientMedicalProfile']?.toString().trim().isNotEmpty == true)
+                ? json['patientMedicalProfile'].toString().trim()
+                : defaultMedicalProfilePt,
         autoSmsEnabled: json['autoSmsEnabled'] != false,
         triggerThresholdMgDl:
             ((json['triggerThresholdMgDl'] as num?)?.toInt() ?? 40)
@@ -382,12 +396,14 @@ class EmergencyAlertService {
   final GeminiAssistantService _geminiService;
   final Future<SharedPreferences?> Function() _prefsProvider;
   final DateTime Function() _nowProvider;
+  final Future<bool> Function()? _pendingAutoSosConsumer;
 
   EmergencyAlertService({
     EmergencyDispatchGateway? gateway,
     GeminiAssistantService? geminiService,
     Future<SharedPreferences?> Function()? prefsProvider,
     DateTime Function()? nowProvider,
+    this._pendingAutoSosConsumer,
   })  : _gateway = gateway ?? MethodChannelEmergencyGateway(),
         _geminiService = geminiService ?? GeminiAssistantService(),
         _prefsProvider = prefsProvider ?? _defaultPrefs,
@@ -409,11 +425,13 @@ class EmergencyAlertService {
         final parsed = EmergencyAlertConfig.fromJson(
           Map<String, dynamic>.from(jsonDecode(raw) as Map),
         );
-        if (parsed.contacts.isNotEmpty) return parsed;
+        // Respect any explicitly saved configuration (never overwrite with
+        // bundled defaults even if the user intentionally cleared contacts).
+        return parsed;
       } catch (_) {}
     }
 
-    // Seed default contacts from gitignored local BuildConfig on first launch
+    // Seed default contacts from gitignored local BuildConfig ONLY on first launch
     final bundled = await _gateway.getBundledDefaultContacts();
     final initial = EmergencyAlertConfig(contacts: bundled);
     if (bundled.isNotEmpty) {
@@ -424,8 +442,22 @@ class EmergencyAlertService {
 
   Future<void> saveConfig(EmergencyAlertConfig config) async {
     final prefs = await _prefsProvider();
-    if (prefs == null) return;
-    await prefs.setString(prefKeyEmergencyConfig, jsonEncode(config.toJson()));
+    if (prefs != null) {
+      await prefs.setString(
+        prefKeyEmergencyConfig,
+        jsonEncode(config.toJson()),
+      );
+    }
+    try {
+      await HomeWidget.saveWidgetData<String>(
+        'sos_auto_enabled',
+        config.autoSmsEnabled ? 'true' : 'false',
+      );
+      await HomeWidget.saveWidgetData<String>(
+        'sos_threshold_mgdl',
+        config.triggerThresholdMgDl.toString(),
+      );
+    } catch (_) {}
   }
 
   Future<bool> isSendSmsPermissionGranted() =>
@@ -458,49 +490,60 @@ class EmergencyAlertService {
   Future<void> setKeepScreenOn(bool enable) =>
       _gateway.setKeepScreenOn(enable);
 
+  /// Consumes any pending `auto_open_sos` flag captured by `MainActivity` when
+  /// the user taps a native background Emergency SOS notification.
+  Future<bool> consumePendingAutoSos() async {
+    if (_pendingAutoSosConsumer != null) {
+      return _pendingAutoSosConsumer();
+    }
+    try {
+      const channel = MethodChannel('com.minimed.bridge/notifications');
+      final pending = await channel.invokeMethod<bool>('consumePendingAutoSos');
+      return pending ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
   Future<String?> loadLastEmergencyReport() async {
     final prefs = await _prefsProvider();
     return prefs?.getString(prefKeyLastEmergencyReport);
   }
 
-  /// Evaluates whether telemetry indicates severe hypoglycemia warranting the
-  /// immediate Parent SMS + 10-minute escalation timer -> 15s siren -> 112 flow.
+  /// Single strict emergency trigger rule:
+  /// Fires automatically ONLY when:
+  /// 1) A non-stale `SEVERE_LOW_SG` (< 40 / LOW) pump/sensor alert is active, OR
+  /// 2) The actual non-stale sensor reading is `<= config.triggerThresholdMgDl` (default 40).
+  /// Never fires from 30-minute predictions and never fires on stale cached data.
   static bool isEmergencyCondition({
     required PumpTelemetry telemetry,
-    required GlucosePredictionResult prediction30m,
+    GlucosePredictionResult? prediction30m,
     required EmergencyAlertConfig config,
     DateTime? asOf,
   }) {
     final now = asOf ?? DateTime.now();
 
-    // 1. Pump explicitly signaled SEVERE_LOW_SG (<40 mg/dL / LOW)
-    if (telemetry.sensorAlerts.any((a) => a.code == 'SEVERE_LOW_SG')) {
-      return true;
+    // 1. Check SEVERE_LOW_SG (<40 mg/dL / LOW) ONLY if its timestamp is fresh!
+    for (final alert in telemetry.sensorAlerts) {
+      if (alert.code == 'SEVERE_LOW_SG') {
+        final alertTs = alert.timestamp ?? telemetry.sgDateTime;
+        if (alertTs != null) {
+          final age = now.difference(alertTs);
+          final isFresh = !age.isNegative
+              ? age <= PumpTelemetry.staleThreshold
+              : age.abs() <= const Duration(minutes: 2);
+          if (isFresh) return true;
+        }
+      }
     }
 
+    // 2. Check actual measured sensor glucose (must exist and not be stale)
     final sg = telemetry.sgValue;
     if (sg == null || telemetry.isReadingStaleAt(now)) {
       return false;
     }
 
-    // 2. Measured glucose is at or below configured emergency threshold (default <= 40)
-    if (sg <= config.triggerThresholdMgDl) {
-      return true;
-    }
-
-    // 3. Pump already suspended + still dropping rapidly with 30m prediction <= 40 mg/dL
-    final est30 = prediction30m.estimatedSg30m;
-    if (telemetry.isPumpSuspended &&
-        sg < 55 &&
-        est30 != null &&
-        est30 <= 40 &&
-        (telemetry.sgTrend == 'DOWN' ||
-            telemetry.sgTrend == 'DOWN_DOUBLE' ||
-            telemetry.sgTrend == 'DOUBLE_DOWN')) {
-      return true;
-    }
-
-    return false;
+    return sg <= config.triggerThresholdMgDl;
   }
 
   Future<bool> isWithinCooldown() async {
@@ -547,11 +590,20 @@ class EmergencyAlertService {
         ? 'Localização atual: ${location.spokenPt}. '
         : 'Localização GPS enviada por SMS aos familiares. ';
 
+    final profile = config.patientMedicalProfile.trim().isNotEmpty
+        ? config.patientMedicalProfile.trim()
+        : EmergencyAlertConfig.defaultMedicalProfilePt;
+    final celiacNote = profile.toLowerCase().contains('celíac') ||
+            profile.toLowerCase().contains('celiac')
+        ? 'Atenção: é celíaco, não administrar alimentos com glúten. '
+        : '';
+
     return 'Atenção 112. Por favor encaminhe esta chamada imediatamente para os serviços médicos, INEM, CODU. '
-        'Trata-se de uma emergência médica: uma pessoa com diabetes tipo 1 está em hipoglicemia severa e pode estar inconsciente. '
+        'Trata-se de uma emergência médica: $profile, em hipoglicemia severa e possivelmente inconsciente. '
         'Nome: ${config.patientName}. Usa bomba de insulina Medtronic MiniMed 780G. '
+        '$celiacNote'
         'Glicemia atual: $sgSpoken. $iobSpoken$suspSpoken$extraSpoken$locSpoken'
-        'Repito: encaminhe imediatamente para os serviços médicos, INEM, hipoglicemia severa. Por favor envie uma ambulância.';
+        'Repito: encaminhe imediatamente para os serviços médicos, INEM, $profile, em hipoglicemia severa. Por favor envie uma ambulância.';
   }
 
   /// Builds a concise Portuguese emergency SMS report using Gemini AI with an
@@ -587,7 +639,7 @@ class EmergencyAlertService {
 
     final systemInstruction =
         'Rediges uma mensagem SMS de emergência médica em Português de Portugal '
-        'para os pais do ${config.patientName} (diabetes tipo 1, bomba Medtronic MiniMed 780G). '
+        'para os pais do ${config.patientName} (${config.patientMedicalProfile}, bomba Medtronic MiniMed 780G). '
         'A mensagem DEVE começar exatamente por: '
         '"ATENÇÃO: Mensagem automatizada da app MiniMed 780G do ${config.patientName}." '
         'Inclui num único parágrafo curto e direto (máximo 420 caracteres, sem markdown nem asteriscos): '

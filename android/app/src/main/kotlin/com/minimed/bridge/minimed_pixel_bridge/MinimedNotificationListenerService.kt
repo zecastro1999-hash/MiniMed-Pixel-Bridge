@@ -150,6 +150,9 @@ class MinimedNotificationListenerService : NotificationListenerService() {
             lowerCombined.contains("erro do sensor") || lowerCombined.contains("erro no sensor") ||
                 lowerCombined.contains("falha do sensor") || lowerCombined.contains("sensor error") ->
                 Triple("SENSOR_ERROR", "Erro no sensor", true)
+            lowerCombined.contains("abaixo de 40") || lowerCombined.contains("below 40") ||
+                lowerCombined.contains("hipoglicemia grave") || lowerCombined.contains("urgent low") ->
+                Triple("SEVERE_LOW_SG", "Abaixo de 40 mg/dL (LOW)", false)
             else -> Triple<String?, String?, Boolean>(null, null, false)
         }
 
@@ -199,6 +202,13 @@ class MinimedNotificationListenerService : NotificationListenerService() {
         editor.apply()
 
         MinimedWidgetProvider.updateAllWidgets(applicationContext)
+        MinimedRichNotificationService.maybeTriggerNativeBackgroundSos(
+            context = applicationContext,
+            sgValue = sgValue,
+            readingTimestampMs = eventTimeMs,
+            sensorAlertCode = sensorWarningCode,
+            sensorAlertTimestampMs = eventTimeMs
+        )
 
         val payload = HashMap<String, Any>()
         payload["eventType"] = "notification"
